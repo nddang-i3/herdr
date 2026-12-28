@@ -10,8 +10,12 @@ use ratatui::{
 
 use super::*;
 
-pub(super) struct AgentRow {
-    pub(super) pane_id: String,
+pub(super) struct AgentRow<'a> {
+    pub(super) pane_id: &'a str,
+    pub(super) endpoint: Option<&'a ClientShellEndpoint>,
+    workspace: &'a ClientShellWorkspace,
+    group_size: usize,
+    default_rows: bool,
     pub(super) status: crate::api::schema::AgentStatus,
     pub(super) focused: bool,
     pub(super) rows: Vec<Vec<crate::ui::ResolvedToken>>,
@@ -67,23 +71,24 @@ pub(super) fn render_agent_panel(
         return;
     }
 
-    let rows = agent_rows(snapshot, config, None);
+    let rows = ordered_agent_pane_ids(snapshot, config.agent_panel_sort)
+        .into_iter()
+        .filter_map(|pane_id| {
+            let agent = snapshot
+                .agents
+                .iter()
+                .find(|agent| agent.pane_id == pane_id)?;
+            agent_row(snapshot, agent, config, None)
+        })
+        .collect::<Vec<_>>();
     render_agent_list(
         buffer,
         area,
-        &rows,
-        snapshot
-            .agent_view_label
-            .as_ref()
-            .map(|_| " no matching agents"),
+        rows,
+        snapshot.agent_view_label.as_deref(),
         config,
         agent_scroll,
         hits,
-        |row| row.rows.len(),
-        |buffer, rect, row, hits| {
-            hits.agents.push((rect, row.pane_id.clone()));
-            render_agent_row(buffer, rect, row, config);
-        },
     );
 }
 
@@ -151,16 +156,115 @@ pub(super) fn render_agent_panel_header(
     true
 }
 
-pub(super) fn render_agent_list<T>(
+pub(super) struct AgentLayout {
+    pub(super) heights: Vec<u16>,
+    pub(super) gaps: Vec<u16>,
+    pub(super) height: u16,
+}
+
+impl AgentRow<'_> {
+    fn omit_workspace(&mut self) {
+        use crate::ui::ResolvedTokenKind::{HarnessLogo, StateIcon, Workspace};
+        for line in &mut self.rows {
+            line.retain(|token| !matches!(token.kind, Workspace(_)));
+        }
+        self.rows.retain(|line| !line.is_empty());
+        if let [first, second] = self.rows.as_mut_slice() {
+            if first
+                .iter()
+                .all(|token| matches!(token.kind, StateIcon | HarnessLogo(..)))
+            {
+                first.append(second);
+                self.rows.pop();
+            }
+        }
+    }
+
+    fn same_group(&self, other: &Self) -> bool {
+        self.workspace.workspace_id == other.workspace.workspace_id
+            && self.endpoint.map(|e| &e.endpoint_id) == other.endpoint.map(|e| &e.endpoint_id)
+    }
+}
+
+pub(super) fn agent_layout(
+    rows: &mut [AgentRow<'_>],
+    config: &ClientShellConfig,
+    agent_view_label: Option<&str>,
+    body_height: u16,
+) -> AgentLayout {
+    // Reserve one heading above the first visible agent. Later headings occupy
+    // gaps between groups, so scroll offsets and focus indices stay agent-based.
+    let grouped = config.agent_panel_sort == crate::config::AgentPanelSortConfig::Spaces
+        && agent_view_label.is_none()
+        && body_height >= 3;
+    let mut gaps = vec![config.agents.row_gap; rows.len()];
+    if grouped {
+        let mut end = 0;
+        for group in rows.chunk_by_mut(AgentRow::same_group) {
+            let count = group.len();
+            for row in group {
+                row.group_size = count;
+                if row.default_rows {
+                    row.omit_workspace();
+                }
+            }
+            end += count;
+            gaps[end - 1] = config.agents.row_gap.max(1).saturating_add(1);
+        }
+    }
+    if let Some(last) = gaps.last_mut() {
+        *last = 0;
+    }
+    let heights = rows
+        .iter()
+        .map(|row| row.rows.len().clamp(1, u16::MAX as usize) as u16)
+        .collect();
+    AgentLayout {
+        heights,
+        gaps,
+        height: body_height.saturating_sub(u16::from(grouped)),
+    }
+}
+
+fn render_divider(buffer: &mut Buffer, rect: Rect, row: &AgentRow<'_>, palette: &Palette) {
+    let width = rect.width as usize;
+    let count = row.group_size.to_string();
+    let name = Style::default()
+        .fg(palette.text)
+        .add_modifier(Modifier::BOLD);
+    let rule = Style::default().fg(palette.surface0);
+    let muted = Style::default().fg(palette.overlay0);
+    let label = &row.workspace.label;
+    if width < 11 + count.len() {
+        buffer.set_stringn(
+            rect.x,
+            rect.y,
+            crate::ui::truncate_end(label, width),
+            width,
+            name,
+        );
+        return;
+    }
+    let label = crate::ui::truncate_end(label, width - 9 - count.len());
+    let fill = width.saturating_sub(8 + display_width(&label) + count.len());
+    let line = Line::from(vec![
+        ratatui::text::Span::styled("── ", rule),
+        ratatui::text::Span::styled(label, name),
+        ratatui::text::Span::styled(format!(" {} ", "─".repeat(fill)), rule),
+        ratatui::text::Span::styled(count, muted),
+        ratatui::text::Span::styled(" ──", rule),
+    ]);
+    line.render(rect, buffer);
+}
+
+pub(super) fn render_agent_list(
     buffer: &mut Buffer,
     area: Rect,
-    rows: &[T],
-    empty_message: Option<&str>,
+    mut rows: Vec<AgentRow<'_>>,
+    agent_view_label: Option<&str>,
     config: &ClientShellConfig,
     agent_scroll: &mut usize,
     hits: &mut ShellHitMap,
-    row_lines: impl Fn(&T) -> usize,
-    mut render_row: impl FnMut(&mut Buffer, Rect, &T, &mut ShellHitMap),
 ) {
     let body = Rect::new(
         area.x,
@@ -171,13 +275,13 @@ pub(super) fn render_agent_list<T>(
     hits.agent_body = body;
     if body.is_empty() || rows.is_empty() {
         *agent_scroll = 0;
-        if let Some(message) = empty_message.filter(|_| !body.is_empty()) {
+        if agent_view_label.is_some() && !body.is_empty() {
             put_text(
                 buffer,
                 body.x,
                 body.y,
                 body.width,
-                message,
+                " no matching agents",
                 Style::default()
                     .fg(config.palette.overlay0)
                     .add_modifier(Modifier::DIM),
@@ -186,23 +290,13 @@ pub(super) fn render_agent_list<T>(
         return;
     }
 
-    let row_heights = rows
-        .iter()
-        .map(|row| row_lines(row).max(1).min(u16::MAX as usize) as u16)
-        .collect::<Vec<_>>();
-    let gaps = rows
-        .iter()
-        .enumerate()
-        .map(|(index, _)| {
-            if index + 1 < rows.len() {
-                config.agents.row_gap
-            } else {
-                0
-            }
-        })
-        .collect::<Vec<_>>();
-    let metrics =
-        super::scroll::list_scroll_metrics(&row_heights, &gaps, body.height, *agent_scroll);
+    let layout = agent_layout(&mut rows, config, agent_view_label, body.height);
+    let metrics = super::scroll::list_scroll_metrics(
+        &layout.heights,
+        &layout.gaps,
+        layout.height,
+        *agent_scroll,
+    );
     hits.agent_max_scroll = metrics.max_offset_from_bottom;
     hits.agent_scroll_metrics = Some(metrics);
     *agent_scroll = metrics
@@ -210,21 +304,37 @@ pub(super) fn render_agent_list<T>(
         .saturating_sub(metrics.offset_from_bottom);
     let show_scrollbar = metrics.max_offset_from_bottom > 0 && body.width > 1;
     let content_width = body.width.saturating_sub(u16::from(show_scrollbar));
-    let mut y = body.y;
+    let mut y = body.y + (body.height - layout.height);
     for (index, row) in rows.iter().enumerate().skip(*agent_scroll) {
-        let height = row_heights[index].min(body.height);
+        let height = layout.heights[index].min(layout.height);
         if y.saturating_add(height) > body.bottom() {
             break;
         }
+        if row.group_size > 0 && (index == *agent_scroll || !row.same_group(&rows[index - 1])) {
+            render_divider(
+                buffer,
+                Rect::new(body.x, y - 1, content_width, 1),
+                row,
+                &config.palette,
+            );
+        }
         let rect = Rect::new(body.x, y, content_width, height);
-        render_row(buffer, rect, row, hits);
-        y = y
-            .saturating_add(height)
-            .saturating_add(if index + 1 < rows.len() {
-                config.agents.row_gap
-            } else {
-                0
-            });
+        render_agent_row(buffer, rect, row, config);
+        if let Some(endpoint) = row.endpoint {
+            if endpoint.status != ClientEndpointStatus::Online {
+                buffer.set_style(
+                    rect,
+                    Style::default()
+                        .fg(config.palette.overlay0)
+                        .add_modifier(Modifier::DIM),
+                );
+            }
+            hits.endpoint_agents
+                .push((rect, endpoint.endpoint_id.clone(), row.pane_id.to_owned()));
+        } else {
+            hits.agents.push((rect, row.pane_id.to_owned()));
+        }
+        y = y.saturating_add(height).saturating_add(layout.gaps[index]);
     }
 
     if show_scrollbar {
@@ -234,27 +344,29 @@ pub(super) fn render_agent_list<T>(
     }
 }
 
-pub(super) fn agent_rows(
-    snapshot: &ClientShellSnapshot,
-    config: &ClientShellConfig,
-    machine: Option<&str>,
-) -> Vec<AgentRow> {
-    ordered_agent_pane_ids(snapshot, config.agent_panel_sort)
-        .into_iter()
-        .filter_map(|pane_id| agent_row(snapshot, &pane_id, config, machine))
-        .collect()
+fn harness_logo(agent: crate::detect::Agent) -> Option<crate::ui::ResolvedToken> {
+    use crate::detect::Agent;
+    use ratatui::style::Color::Rgb;
+    // Each mark occupies two columns. Ghostty uses the blank cell for wide glyphs.
+    // The Antigravity color font supplies its own palette. White is its fallback.
+    let (glyph, color) = match agent {
+        Agent::Antigravity => ("\u{f5001} ", Rgb(255, 255, 255)),
+        Agent::Claude => ("\u{f5002} ", Rgb(245, 154, 118)),
+        Agent::Codex => ("\u{f5003} ", Rgb(255, 255, 255)),
+        _ => return None,
+    };
+    Some(crate::ui::ResolvedToken {
+        kind: crate::ui::ResolvedTokenKind::HarnessLogo(glyph, color),
+        style: Default::default(),
+    })
 }
 
-pub(super) fn agent_row(
-    snapshot: &ClientShellSnapshot,
-    pane_id: &str,
+pub(super) fn agent_row<'a>(
+    snapshot: &'a ClientShellSnapshot,
+    agent: &'a crate::protocol::ClientShellAgent,
     config: &ClientShellConfig,
-    machine: Option<&str>,
-) -> Option<AgentRow> {
-    let agent = snapshot
-        .agents
-        .iter()
-        .find(|agent| agent.pane_id == pane_id)?;
+    endpoint: Option<&'a ClientShellEndpoint>,
+) -> Option<AgentRow<'a>> {
     let workspace = snapshot
         .workspaces
         .iter()
@@ -272,12 +384,6 @@ pub(super) fn agent_row(
     let tab_label = tab
         .filter(|tab| tab_count > 1 || tab.custom_label)
         .map(|tab| tab.label.as_str());
-    let agent_label = agent
-        .display_agent
-        .as_deref()
-        .or(agent.name.as_deref())
-        .or(agent.agent.as_deref())
-        .or(agent.title.as_deref());
     let labels = agent
         .state_labels
         .iter()
@@ -292,10 +398,45 @@ pub(super) fn agent_row(
         .agent
         .as_deref()
         .and_then(crate::detect::parse_agent_label);
-    let rows = crate::ui::sidebar_agent_rows(
+    // Only the built-in layout moves its workspace token to the heading.
+    // Custom rows may rely on the workspace as their only label.
+    static DEFAULT: std::sync::LazyLock<crate::config::AgentsSidebarConfig> =
+        std::sync::LazyLock::new(Default::default);
+    let default_rows = config.agents.rows_for_agent(canonical_agent) == &DEFAULT.rows;
+    let logo = canonical_agent
+        .filter(|_| default_rows && config.harness_logos)
+        .and_then(harness_logo);
+    let agent_label = if logo.is_some() {
+        // Keep custom names and metadata, even if another harness has that name.
+        let custom = |label: &&str| {
+            let alias = match canonical_agent {
+                Some(crate::detect::Agent::Claude) => "Claude Code",
+                Some(crate::detect::Agent::Codex) => "Codex CLI",
+                _ => "Antigravity",
+            };
+            !label.eq_ignore_ascii_case(alias)
+                && !agent
+                    .agent
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(label))
+        };
+        agent
+            .display_agent
+            .as_deref()
+            .filter(custom)
+            .or_else(|| agent.name.as_deref().filter(custom))
+    } else {
+        agent
+            .display_agent
+            .as_deref()
+            .or(agent.name.as_deref())
+            .or(agent.agent.as_deref())
+            .or(agent.title.as_deref())
+    };
+    let mut rows = crate::ui::sidebar_agent_rows(
         &config.agents,
         crate::ui::AgentTokenContext {
-            machine,
+            machine: endpoint.map(|e| e.label.as_str()),
             workspace: &workspace.label,
             tab: tab_label,
             pane: agent
@@ -310,18 +451,26 @@ pub(super) fn agent_row(
         },
         state_text,
     );
+    if let Some(logo) = logo {
+        // The built-in first line always begins with the status indicator.
+        rows[0].insert(1, logo);
+    }
     Some(AgentRow {
-        pane_id: agent.pane_id.clone(),
+        default_rows,
+        pane_id: &agent.pane_id,
+        workspace,
+        endpoint,
+        group_size: 0,
         status: agent.agent_status,
         focused: agent.focused,
         rows,
     })
 }
 
-pub(super) fn render_agent_row(
+fn render_agent_row(
     buffer: &mut Buffer,
     rect: Rect,
-    row: &AgentRow,
+    row: &AgentRow<'_>,
     config: &ClientShellConfig,
 ) {
     let palette = &config.palette;
@@ -345,13 +494,15 @@ pub(super) fn render_agent_row(
         status_icon(row.status, config.status_indicators),
         Style::default().fg(status_color(row.status, palette)),
     );
+    let fallback;
     let rows = if row.rows.is_empty() {
-        vec![vec![crate::ui::ResolvedToken {
+        fallback = [vec![crate::ui::ResolvedToken {
             kind: crate::ui::ResolvedTokenKind::StateIcon,
             style: Default::default(),
-        }]]
+        }]];
+        fallback.as_slice()
     } else {
-        row.rows.clone()
+        row.rows.as_slice()
     };
     for (index, tokens) in rows.iter().take(rect.height as usize).enumerate() {
         let indent = if index == 0 { 1 } else { 3 };
