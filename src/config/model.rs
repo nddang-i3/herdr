@@ -960,6 +960,8 @@ pub struct UiConfig {
     pub redraw_on_focus_gained: bool,
     /// Lines to scroll per mouse wheel notch. Default: 3.
     pub mouse_scroll_lines: Option<NonZeroUsize>,
+    /// Animate multi-line pane scrollback wheel steps smoothly at high refresh rate. Default: true.
+    pub smooth_scroll: bool,
     /// Ask for confirmation before closing a workspace. Default: true.
     pub confirm_close: bool,
     /// Ask for a tab name before creating a new tab. Default: true.
@@ -1210,6 +1212,7 @@ impl Default for UiConfig {
             right_click_passthrough_modifier: RightClickPassthroughModifierConfig::default(),
             redraw_on_focus_gained: true,
             mouse_scroll_lines: None,
+            smooth_scroll: true,
             confirm_close: true,
             prompt_new_tab_name: true,
             prompt_new_workspace_name: false,
@@ -1868,6 +1871,19 @@ mouse_scroll_lines = 1
 mouse_scroll_lines = 0
 "#;
         assert!(toml::from_str::<Config>(toml).is_err());
+    }
+
+    #[test]
+    fn smooth_scroll_defaults_true_and_parses() {
+        let default_config = Config::default();
+        assert!(default_config.ui.smooth_scroll);
+
+        let toml = r#"
+[ui]
+smooth_scroll = false
+"#;
+        let config: Config = toml::from_str(toml).unwrap();
+        assert!(!config.ui.smooth_scroll);
     }
 
     #[test]

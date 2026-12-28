@@ -33,6 +33,80 @@ impl HeadlessServer {
         *used += 1;
     }
 
+    pub(super) fn apply_signed_scroll_step(
+        runtime: &crate::terminal::TerminalRuntime,
+        delta: i32,
+    ) -> (bool, bool) {
+        if delta == 0 {
+            return (false, false);
+        }
+        let before = runtime.scroll_metrics();
+        let lines = delta.unsigned_abs() as usize;
+        if delta > 0 {
+            runtime.scroll_up(lines);
+        } else {
+            runtime.scroll_down(lines);
+        }
+        let after = runtime.scroll_metrics();
+        let changed = after != before;
+        let hit_boundary = match after {
+            Some(metrics) if delta > 0 => {
+                metrics.offset_from_bottom >= metrics.max_offset_from_bottom
+            }
+            Some(metrics) if delta < 0 => metrics.offset_from_bottom == 0,
+            _ => true,
+        };
+        (changed, hit_boundary)
+    }
+
+    pub(super) fn step_smooth_scroll(&mut self, now: Instant) -> (bool, bool) {
+        if !self.app.state.smooth_scroll {
+            self.smooth_scroll.clear();
+            return (false, false);
+        }
+        let steps = self.smooth_scroll.advance_due(now);
+        if steps.is_empty() {
+            return (false, false);
+        }
+        let mut any_changed = false;
+        let mut needs_full = false;
+        for (pane_id, delta) in steps {
+            let Some((workspace_index, runtime_pane_id)) = self.app.parse_pane_id(&pane_id) else {
+                self.smooth_scroll.cancel(&pane_id);
+                continue;
+            };
+            let Some(runtime) = self.app.state.runtime_for_pane_in_workspace(
+                &self.app.terminal_runtimes,
+                workspace_index,
+                runtime_pane_id,
+            ) else {
+                self.smooth_scroll.cancel(&pane_id);
+                continue;
+            };
+            if !matches!(
+                runtime.wheel_routing(),
+                Some(crate::pane::WheelRouting::HostScroll) | None
+            ) {
+                self.smooth_scroll.cancel(&pane_id);
+                continue;
+            }
+            let (changed, hit_boundary) = Self::apply_signed_scroll_step(runtime, delta);
+            if hit_boundary {
+                self.smooth_scroll.cancel(&pane_id);
+            }
+            if changed {
+                any_changed = true;
+                self.note_interactive_input(runtime_pane_id, now);
+                if self.app.state.popup_pane.is_none() {
+                    self.app.render_dirty.request_pty(runtime_pane_id);
+                } else {
+                    needs_full = true;
+                }
+            }
+        }
+        (any_changed, needs_full)
+    }
+
     fn shell_focused_runtime(
         &self,
         client_id: u64,

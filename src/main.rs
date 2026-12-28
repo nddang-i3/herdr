@@ -281,6 +281,9 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # Pane scrollback lines to scroll per mouse wheel notch.
 # mouse_scroll_lines = 3
 
+# Smoothly interpolate multi-line pane scrollback wheel steps at high refresh rate.
+# smooth_scroll = true
+
 # Ask for confirmation before closing a workspace
 # confirm_close = true
 
