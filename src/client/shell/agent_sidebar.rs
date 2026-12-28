@@ -382,7 +382,7 @@ pub(super) fn agent_row<'a>(
         .filter(|candidate| candidate.workspace_id == agent.workspace_id)
         .count();
     let tab_label = tab
-        .filter(|tab| tab_count > 1 || tab.custom_label)
+        .filter(|tab| tab_count > 1 || !task_tabs::numbered(tab))
         .map(|tab| tab.label.as_str());
     let labels = agent
         .state_labels
@@ -433,6 +433,21 @@ pub(super) fn agent_row<'a>(
             .or(agent.agent.as_deref())
             .or(agent.title.as_deref())
     };
+    // A restored chat can have neither a native title nor a visible sent prompt.
+    // Keep this hint out of the snapshot so the first real title can replace it.
+    let tab_label = tab_label.or_else(|| {
+        if logo.is_none() || agent_label.is_some() {
+            return None;
+        }
+        let pane = pane?;
+        pane.label.as_deref().or_else(|| {
+            pane.foreground_cwd
+                .as_deref()
+                .or(pane.cwd.as_deref())?
+                .rsplit(['/', '\\'])
+                .find(|part| !part.is_empty())
+        })
+    });
     let mut rows = crate::ui::sidebar_agent_rows(
         &config.agents,
         crate::ui::AgentTokenContext {

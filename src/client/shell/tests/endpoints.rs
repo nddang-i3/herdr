@@ -3171,3 +3171,54 @@ fn harness_logos_replace_only_harness_labels_on_the_default_agent_rows() {
     let custom = state.compose(106, 48).unwrap();
     cell_symbol_position(&custom, state.hits.agents[2].0, "codex");
 }
+
+#[tokio::test]
+async fn single_tab_agent_rows_show_auto_titles_beside_machine_and_logo() {
+    use super::chat_blocks::{terminal, AGY, CLAUDE};
+    use ratatui::style::Color::Rgb;
+    for (kind, ansi, native, expected) in [
+        ("agy", AGY, None, "A prompt"),
+        ("agy", "", None, "repo"),
+        ("claude", CLAUDE, Some("Fix cache"), "Fix cache"),
+        ("codex", "", Some("Fix cache | repo"), "Fix cache"),
+    ] {
+        let (mut state, remote) = state_with_remote();
+        state.config.harness_logos = true;
+        state.config.chat_block_bg = Some(Rgb(54, 55, 55));
+        state.config.palette.text = Rgb(228, 230, 231);
+        let mut local = snapshot();
+        local.agents.push(ClientShellAgent {
+            agent: Some(kind.into()),
+            terminal_title_stripped: native.map(str::to_owned),
+            ..agent(kind, AgentStatus::Working, 1)
+        });
+        let mut other = local.clone();
+        other.boot_id = "remote-boot".into();
+        other.agents[0].title = Some("Remote job".into());
+        state.set_endpoint_snapshot(&remote, Box::new(other));
+        state.set_snapshot(Box::new(local));
+        state.set_pane_surface(terminal(16, 6, ansi.as_bytes()));
+        let frame = state.compose(110, 42).unwrap();
+        let lines = frame_rows(&frame);
+        for (endpoint, machine, task) in [
+            (ClientEndpointId::Local, "Local", expected),
+            (remote, "Build", "Remote job"),
+        ] {
+            let rect = state
+                .hits
+                .endpoint_agents
+                .iter()
+                .find(|(_, id, _)| id == &endpoint)
+                .unwrap()
+                .0;
+            let line: String = lines[rect.y as usize]
+                .chars()
+                .take(rect.width as usize)
+                .collect();
+            assert!(
+                line.contains(machine) && line.contains(task),
+                "{kind} {machine}: {line:?}"
+            );
+        }
+    }
+}

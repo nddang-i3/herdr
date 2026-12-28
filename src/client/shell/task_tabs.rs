@@ -2,7 +2,7 @@
 use super::*;
 use crate::protocol::{ClientShellAgent, ClientShellTab};
 
-fn numbered(tab: &ClientShellTab) -> bool {
+pub(super) fn numbered(tab: &ClientShellTab) -> bool {
     !tab.custom_label && tab.label.parse::<usize>().is_ok()
 }
 

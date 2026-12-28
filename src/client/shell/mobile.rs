@@ -663,7 +663,9 @@ fn mobile_items(
                 .iter()
                 .filter(|candidate| candidate.workspace_id == agent.workspace_id)
                 .count();
-            if let Some(tab) = tab.filter(|tab| tab.custom_label || workspace_tab_count > 1) {
+            if let Some(tab) =
+                tab.filter(|tab| workspace_tab_count > 1 || !task_tabs::numbered(tab))
+            {
                 detail.push(tab.label.clone());
             }
             let status_key = status_text(agent.agent_status);
@@ -897,7 +899,7 @@ fn mobile_items(
             } else {
                 palette.panel_bg
             };
-            let label = if tab.custom_label {
+            let label = if !task_tabs::numbered(tab) {
                 format!("{} · {}", index + 1, tab.label)
             } else {
                 format!("tab {}", tab.label)

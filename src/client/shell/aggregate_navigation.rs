@@ -363,8 +363,7 @@ pub(super) fn navigator_rows(
                                 .as_deref()
                                 .or(agent.terminal_title_stripped.as_deref())
                         });
-                        let tab_name = (tab.custom_label || tab.label.parse::<usize>().is_err())
-                            .then_some(tab.label.as_str());
+                        let tab_name = (!task_tabs::numbered(tab)).then_some(tab.label.as_str());
                         let label = if tab_panes.len() == 1 {
                             match name.or(tab_name).or(title) {
                                 Some(label) => label.to_owned(),
