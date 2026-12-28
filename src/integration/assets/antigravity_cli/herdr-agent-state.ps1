@@ -2,7 +2,7 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=antigravity_cli
-# HERDR_INTEGRATION_VERSION=4
+# HERDR_INTEGRATION_VERSION=5
 
 # Session-only: this hook reports the Antigravity conversation so Herdr can
 # resume the pane. Lifecycle state comes from Herdr's screen detection.
@@ -55,6 +55,12 @@ try {
         $sessionArgs += @("--agent-session-path", "$($payload.transcriptPath)")
     }
     & $herdr @sessionArgs 2>$null | Out-Null
+
+    $model = $payload.model
+    if ($payload.modelId -is [string] -and $payload.modelId.Trim()) { $model = $payload.modelId }
+    if ($env:HERDR_AGENT_ROLE -and $model -is [string] -and $model.Trim()) {
+        & $herdr pane report-metadata $env:HERDR_PANE_ID --source "herdr:antigravity_cli" --seq "$seq" --token "model=$model" 2>$null | Out-Null
+    }
 } catch {
 }
 

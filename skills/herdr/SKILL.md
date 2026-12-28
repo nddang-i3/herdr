@@ -170,6 +170,22 @@ herdr agent read reviewer --source recent-unwrapped --lines 120
 
 If a wait fails or returns `blocked`, inspect `agent get` and `agent read` before deciding what input to send. A timeout or stalled response does not prove the prompt was never delivered; do not blindly submit it again. Use the pane surface only when raw terminal control is intentional.
 
+## Hand off a code review
+
+When the user requests a handoff, use nstack's `handoff-review` skill. Run the command from the author's pane in the worktree being reviewed. For example, to hand a branch to Claude Opus at high effort:
+
+```bash
+herdr agent handoff-review claude --model opus --effort high --base master \
+  --intent 'Fix stale cache entries after a refresh' \
+  --constraint 'Preserve compatibility with existing cache files'
+```
+
+Herdr finds the worktree root and branch from the current directory. Use `--worktree PATH` or `--branch NAME` for explicit overrides. For a single commit or local edits, replace `--base BASE` with `--commit SHA` or `--uncommitted`. Supply two to five statements in total. Include `--env` only for nonstandard environment instructions.
+
+Herdr checks the nstack review skill and launches Codex, Claude Code, or Antigravity in a background tab on the same machine in the calling workspace. Report `.result.tab.tab_id` and `.result.root_pane.pane_id` to the user. Use the pane ID with `agent get` and `agent read` once detected. Surface native launch errors or interactive blockers to the user.
+
+In the grouped agents panel, reviewers appear under their author while both panes are detected in the same workspace. Click a reviewer to steer it, then click the author to return. The default row shows **Reviewer** above the model and effort. Pass the full native model ID in `--model` when the user specifies a version. Updated session hooks report the resolved `model` token when the harness supplies it. Otherwise Herdr shows the requested ID or alias, or “Default model” when omitted. The reviewer keeps its `herdr_agent_role` even if the author closes. Other tokens include `herdr_review_parent` (author pane ID), `herdr_review_model` and `herdr_review_effort` when supplied.
+
 ## Run an ordinary command in another pane
 
 Create a sibling pane with the same geometry rule, preserve the caller's working directory, and keep user focus unchanged:

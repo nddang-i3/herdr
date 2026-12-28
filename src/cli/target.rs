@@ -293,13 +293,13 @@ fn validate_machine_command(args: &[String]) -> Result<(), String> {
     let subcommand = args.get(2).map(String::as_str).unwrap_or_default();
     let supported = match command {
         "workspace" | "worktree" | "tab" | "pane" | "notification" | "preview" => true,
-        "agent" => {
-            subcommand != "attach"
-                && !(subcommand == "explain"
-                    && args[3..]
-                        .iter()
-                        .any(|arg| arg == "--file" || arg.starts_with("--file=")))
-        }
+        "agent" => match subcommand {
+            "attach" | "handoff-review" => false,
+            "explain" => !args[3..]
+                .iter()
+                .any(|arg| arg == "--file" || arg.starts_with("--file=")),
+            _ => true,
+        },
         "api" => subcommand == "snapshot",
         "status" => subcommand == "server",
         "plugin" => matches!(
@@ -447,6 +447,7 @@ mod tests {
             &["session", "delete", "default"],
             &["server", "live-handoff"],
             &["agent", "attach", "w4:p1"],
+            &["agent", "handoff-review", "--workspace", "w4"],
             &["terminal", "attach", "w4:p1"],
             &["terminal", "session", "control", "w4:p1"],
             &["plugin", "install", "./plugin"],

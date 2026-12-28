@@ -93,40 +93,51 @@ impl App {
             });
         match result {
             Ok((tab_idx, terminal, runtime)) => {
-                self.terminal_runtimes.insert(terminal.id.clone(), runtime);
-                self.state.terminals.insert(terminal.id.clone(), terminal);
-                self.state.remove_alias_shadowed_by_new_pane(
-                    self.state.workspaces[ws_idx].tabs[tab_idx].root_pane,
-                );
-                if let Some(label) = label {
-                    let workspace_id = self.state.workspaces[ws_idx].id.clone();
-                    let tab_id = self.public_tab_id(ws_idx, tab_idx).unwrap_or_else(|| {
-                        crate::workspace::public_tab_id_for_number(&workspace_id, tab_idx + 1)
-                    });
-                    if let Some(tab) = self
-                        .state
-                        .workspaces
-                        .get_mut(ws_idx)
-                        .and_then(|ws| ws.tabs.get_mut(tab_idx))
-                    {
-                        tab.set_custom_name(label);
-                        crate::logging::tab_renamed(&workspace_id, &tab_id);
-                    }
-                }
+                self.register_api_tab(ws_idx, tab_idx, terminal, runtime, label);
                 if focus {
                     self.state.switch_workspace_tab(ws_idx, tab_idx);
                     self.state.mode = Mode::Terminal;
                 }
-                self.schedule_session_save();
-                self.emit_tab_created_events(ws_idx, tab_idx);
-                encode_success(
-                    id,
-                    self.tab_created_result(ws_idx, tab_idx)
-                        .expect("new tab should produce a complete create response"),
-                )
+                self.finish_api_tab_create(id, ws_idx, tab_idx)
             }
             Err(err) => encode_error(id, "tab_create_failed", err.to_string()),
         }
+    }
+
+    pub(super) fn register_api_tab(
+        &mut self,
+        ws_idx: usize,
+        tab_idx: usize,
+        terminal: crate::terminal::TerminalState,
+        runtime: crate::terminal::TerminalRuntime,
+        label: Option<String>,
+    ) {
+        self.terminal_runtimes.insert(terminal.id.clone(), runtime);
+        self.state.terminals.insert(terminal.id.clone(), terminal);
+        let ws = &mut self.state.workspaces[ws_idx];
+        let tab = &mut ws.tabs[tab_idx];
+        let pane_id = tab.root_pane;
+        if let Some(label) = label {
+            tab.set_custom_name(label);
+            let tab_id = crate::workspace::public_tab_id_for_number(&ws.id, tab.number);
+            crate::logging::tab_renamed(&ws.id, &tab_id);
+        }
+        self.state.remove_alias_shadowed_by_new_pane(pane_id);
+    }
+
+    pub(super) fn finish_api_tab_create(
+        &mut self,
+        id: String,
+        ws_idx: usize,
+        tab_idx: usize,
+    ) -> String {
+        self.schedule_session_save();
+        self.emit_tab_created_events(ws_idx, tab_idx);
+        encode_success(
+            id,
+            self.tab_created_result(ws_idx, tab_idx)
+                .expect("new tab should produce a complete create response"),
+        )
     }
 
     pub(super) fn handle_tab_focus(&mut self, id: String, target: TabTarget) -> String {

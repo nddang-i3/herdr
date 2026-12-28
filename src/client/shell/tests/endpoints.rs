@@ -3222,3 +3222,111 @@ async fn single_tab_agent_rows_show_auto_titles_beside_machine_and_logo() {
         }
     }
 }
+
+#[test]
+fn grouped_reviews_follow_author_and_focus_individual_panes() {
+    use crate::api::review::{REVIEW_EFFORT, REVIEW_MODEL, REVIEW_PARENT};
+    let mut projection = snapshot();
+    let reviewer = |id: &str, model: &str| ClientShellAgent {
+        pane_id: id.into(),
+        focused: false,
+        agent: Some("claude".into()),
+        tokens: vec![
+            (REVIEW_PARENT.into(), "pane_1".into()),
+            (REVIEW_MODEL.into(), model.into()),
+            (REVIEW_EFFORT.into(), "high".into()),
+        ],
+        ..agent("review", AgentStatus::Working, 2)
+    };
+    projection.agents = vec![
+        reviewer("pane_3", "claude-opus-5-6"),
+        agent("author", AgentStatus::Idle, 1),
+        ClientShellAgent {
+            pane_id: "pane_2".into(),
+            focused: false,
+            ..agent("other", AgentStatus::Idle, 3)
+        },
+        reviewer("pane_4", "fable-5.2"),
+    ];
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.config.harness_logos = false;
+    state.set_snapshot(Box::new(projection.clone()));
+    state.set_pane_surface(surface());
+    let lines = frame_rows(&state.compose(106, 48).unwrap());
+    let ids = state
+        .hits
+        .agents
+        .iter()
+        .map(|(_, id)| id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["pane_1", "pane_3", "pane_4", "pane_2"]);
+    let first = state.hits.agents[1].0;
+    let second = state.hits.agents[2].0;
+    assert!(lines[first.y as usize].contains("├─"));
+    assert!(lines[first.y as usize].contains("Reviewer"));
+    assert!(lines[first.y as usize + 1].contains("│    Opus 5.6 · High"));
+    assert_eq!(first.height, 2);
+    assert!(lines[second.y as usize + 1].contains("Fable 5.2 · High"));
+    assert!(lines[second.y as usize].contains("└─"));
+    assert_eq!(first.bottom(), second.y);
+    for (rect, id) in [
+        (first, "pane_3"),
+        (second, "pane_4"),
+        (state.hits.agents[0].0, "pane_1"),
+    ] {
+        let click =
+            state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x + 1,
+                row: rect.bottom() - 1,
+                modifiers: KeyModifiers::empty(),
+            })]);
+        assert!(
+            matches!(&click.actions[..], [ClientShellAction::Endpoint { request, .. }]
+            if matches!(&request.method,crate::api::schema::Method::PaneFocus(target) if target.pane_id == id))
+        );
+    }
+    projection.agents.remove(1);
+    projection.agents[0]
+        .tokens
+        .push(("model".into(), "claude-opus-5-7".into()));
+    state.set_snapshot(Box::new(projection));
+    let lines = frame_rows(&state.compose(106, 48).unwrap());
+    assert_eq!(state.hits.agents.len(), 3);
+    let orphan = state.hits.agents[0].0;
+    assert!(lines[orphan.y as usize].contains("Reviewer"));
+    assert!(lines[orphan.y as usize + 1].contains("Opus 5.7 · High"));
+    assert!(lines
+        .iter()
+        .all(|line| !line.contains("├─") && !line.contains("└─")));
+}
+
+#[test]
+fn review_order_is_local_to_the_workspace_and_preserves_custom_views() {
+    use crate::api::review::REVIEW_PARENT;
+    use crate::config::AgentPanelSortConfig::{Priority, Spaces};
+    let mut projection = snapshot();
+    let child = |id: &str, parent: &str| ClientShellAgent {
+        pane_id: id.into(),
+        tokens: vec![(REVIEW_PARENT.into(), parent.into())],
+        ..agent("review", AgentStatus::Blocked, 3)
+    };
+    projection.agents = vec![
+        child("r2", "r1"),
+        agent("author", AgentStatus::Working, 1),
+        child("r1", "pane_1"),
+        ClientShellAgent {
+            workspace_id: "ws_2".into(),
+            ..child("other", "r1")
+        },
+    ];
+    let ordered = super::super::agent_sidebar::ordered_agent_pane_ids;
+    assert_eq!(
+        ordered(&projection, Spaces),
+        ["pane_1", "r1", "r2", "other"]
+    );
+    assert_eq!(ordered(&projection, Priority)[0], "r2");
+    projection.agent_view_label = Some("custom".into());
+    projection.agent_order = vec!["other".into(), "r2".into()];
+    assert_eq!(ordered(&projection, Spaces), ["other", "r2"]);
+}

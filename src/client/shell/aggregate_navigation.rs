@@ -83,19 +83,22 @@ pub(super) fn aggregate_agent_rows<'a>(
     if let Some(Ok(view)) = active_view {
         let mut rows = cached_endpoint_snapshots(endpoints)
             .flat_map(|endpoint| {
-                endpoint
-                    .snapshot
-                    .agents
-                    .iter()
-                    .map(move |agent| AggregateAgentRow {
-                        recency: endpoint
-                            .agent_recency
-                            .get(&agent.pane_id)
-                            .copied()
-                            .unwrap_or_default(),
-                        endpoint,
-                        agent,
-                    })
+                let agents = &endpoint.snapshot.agents;
+                let ordered =
+                    if view.is_none() && sort == crate::config::AgentPanelSortConfig::Spaces {
+                        super::review_tree::ordered(agents)
+                    } else {
+                        agents.iter().collect()
+                    };
+                ordered.into_iter().map(move |agent| AggregateAgentRow {
+                    recency: endpoint
+                        .agent_recency
+                        .get(&agent.pane_id)
+                        .copied()
+                        .unwrap_or_default(),
+                    endpoint,
+                    agent,
+                })
             })
             .collect::<Vec<_>>();
         if let Some(view) = view {

@@ -2,7 +2,7 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=codex
-# HERDR_INTEGRATION_VERSION=10
+# HERDR_INTEGRATION_VERSION=11
 
 param([string]$Action = "")
 
@@ -47,5 +47,10 @@ try {
         $args += @("--session-start-source", "$($payload.source)")
     }
     & $herdr @args 2>$null | Out-Null
+
+    $model = $payload.model
+    if ($env:HERDR_AGENT_ROLE -and $model -is [string] -and $model.Trim()) {
+        & $herdr pane report-metadata $env:HERDR_PANE_ID --source "herdr:codex" --seq "$seq" --token "model=$model" 2>$null | Out-Null
+    }
 } catch {
 }

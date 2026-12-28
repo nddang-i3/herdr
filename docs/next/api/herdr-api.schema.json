@@ -1228,6 +1228,63 @@
     },
     "request": {
       "$defs": {
+        "AgentHandoffReviewParams": {
+          "properties": {
+            "effort": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "env": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "intent": {
+              "description": "Two to five statements of intent or agreed constraints.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "parent_pane_id": {
+              "description": "Author pane in the destination workspace, when launched from Herdr.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "target": {
+              "$ref": "#/schemas/request/$defs/ReviewTarget"
+            },
+            "workspace_id": {
+              "type": "string"
+            },
+            "worktree": {
+              "description": "Absolute worktree path on the server.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "workspace_id",
+            "worktree",
+            "target",
+            "kind",
+            "intent"
+          ],
+          "type": "object"
+        },
         "AgentPromptParams": {
           "properties": {
             "target": {
@@ -3868,6 +3925,58 @@
           ],
           "type": "object"
         },
+        "ReviewTarget": {
+          "oneOf": [
+            {
+              "properties": {
+                "base": {
+                  "type": "string"
+                },
+                "branch": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "branch",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "branch",
+                "base"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "commit": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "commit",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "commit"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "type": {
+                  "const": "uncommitted",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "ServerLiveHandoffParams": {
           "properties": {
             "expected_protocol": {
@@ -6333,6 +6442,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/PreviewOpenParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.handoff_review",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentHandoffReviewParams"
             }
           },
           "required": [

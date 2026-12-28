@@ -258,3 +258,31 @@ pub struct AgentSessionInfo {
     pub kind: crate::agent_resume::AgentSessionRefKind,
     pub value: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ReviewTarget {
+    Branch { branch: String, base: String },
+    Commit { commit: String },
+    Uncommitted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentHandoffReviewParams {
+    /// Author pane in the destination workspace, when launched from Herdr.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pane_id: Option<String>,
+    pub workspace_id: String,
+    /// Absolute worktree path on the server.
+    pub worktree: String,
+    pub target: ReviewTarget,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+    /// Two to five statements of intent or agreed constraints.
+    pub intent: Vec<String>,
+}

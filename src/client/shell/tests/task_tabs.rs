@@ -137,3 +137,28 @@ fn titles_respect_tab_ownership_manual_numbers_and_restart() {
     state.set_snapshot(Box::new(snap));
     assert_eq!(label(&state), "1");
 }
+
+#[test]
+fn review_tab_label_stays_visible_in_the_native_agents_panel() {
+    for sort in [
+        crate::config::AgentPanelSortConfig::Spaces,
+        crate::config::AgentPanelSortConfig::Priority,
+    ] {
+        let mut config = Config::default();
+        config.ui.agent_panel_sort = sort;
+        let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+        let mut snap = projected("codex", "A different harness title");
+        snap.workspaces[0].label = "repo".into();
+        snap.tabs[0].label = "Review · cache".into();
+        snap.tabs[0].custom_label = true;
+        snap.agents[0].agent_status = AgentStatus::Done;
+        state.set_snapshot(Box::new(snap));
+        state.set_pane_surface(surface());
+
+        let frame = state.compose(106, 30).unwrap();
+        let row = state.hits.agents.first().expect("review agent row").0;
+        cell_symbol_position(&frame, row, "Review");
+        assert!(frame_rows(&frame)[0].contains("Review · cache"));
+        assert_eq!(label(&state), "Review · cache");
+    }
+}

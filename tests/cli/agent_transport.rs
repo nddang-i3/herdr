@@ -281,3 +281,70 @@ fn prompt_wait_is_sent_as_one_agent_request() {
     server.join().unwrap();
     cleanup_test_base(&base);
 }
+
+#[test]
+fn handoff_review_infers_the_linked_worktree_and_branch_from_a_subdirectory() {
+    let base = unique_test_dir();
+    let repo = base.join("repo");
+    let checkout = base.join("work tree");
+    create_committed_repo(&repo);
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "fix-cache",
+            checkout.to_str().unwrap(),
+        ],
+    );
+    let nested = checkout.join("src");
+    fs::create_dir(&nested).unwrap();
+    let socket = base.join("herdr.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, line) = accept_fake_cli_operation(&listener);
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        writeln!(
+            stream,
+            "{}",
+            serde_json::json!({"id": request["id"], "result": {}})
+        )
+        .unwrap();
+        request
+    });
+    let args = [
+        "agent",
+        "handoff-review",
+        "agy",
+        "--workspace",
+        "w1",
+        "--base",
+        "main",
+        "--intent",
+        "Fix stale cache entries",
+        "--constraint",
+        "Keep the API",
+    ];
+    let output = run_cli_in_dir(&socket, &args, &nested);
+    assert!(output.status.success(), "{output:?}");
+    let request = server.join().unwrap();
+    assert_eq!(request["method"], "agent.handoff_review");
+    assert_eq!(
+        request["params"]["worktree"],
+        checkout.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        request["params"]["target"],
+        serde_json::json!({
+            "type": "branch", "branch": "fix-cache", "base": "main"
+        })
+    );
+
+    run_git(&checkout, &["checkout", "--quiet", "--detach"]);
+    let detached = run_cli_in_dir(&socket, &args, &nested);
+    assert_eq!(detached.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&detached.stderr).contains("--branch"));
+    cleanup_test_base(&base);
+}

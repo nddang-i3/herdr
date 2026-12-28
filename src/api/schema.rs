@@ -146,6 +146,7 @@ operations::define_operations! {
     PluginPaneFocus(PluginPaneFocusParams) => "plugin.pane.focus", true, false;
     PluginPaneClose(PluginPaneCloseParams) => "plugin.pane.close", true, false;
     PreviewOpen(PreviewOpenParams) => "preview.open", true, false;
+    AgentHandoffReview(AgentHandoffReviewParams) => "agent.handoff_review", true, false;
 }
 
 #[cfg(test)]

@@ -15,6 +15,8 @@ pub(super) struct AgentRow<'a> {
     pub(super) endpoint: Option<&'a ClientShellEndpoint>,
     workspace: &'a ClientShellWorkspace,
     group_size: usize,
+    agent: &'a crate::protocol::ClientShellAgent,
+    branch: String,
     default_rows: bool,
     pub(super) status: crate::api::schema::AgentStatus,
     pub(super) focused: bool,
@@ -38,7 +40,11 @@ pub(super) fn ordered_agent_pane_ids(
             .cloned()
             .collect();
     }
-    let mut agents = snapshot.agents.iter().collect::<Vec<_>>();
+    let mut agents = if sort == crate::config::AgentPanelSortConfig::Spaces {
+        review_tree::ordered(&snapshot.agents)
+    } else {
+        snapshot.agents.iter().collect()
+    };
     if sort == crate::config::AgentPanelSortConfig::Priority {
         agents.sort_by_key(|agent| {
             (
@@ -180,6 +186,63 @@ impl AgentRow<'_> {
         }
     }
 
+    fn show_role(&mut self, role: &str, grouped: bool) {
+        use crate::ui::{ResolvedToken, ResolvedTokenKind as Kind};
+        let item = |kind| ResolvedToken {
+            kind,
+            style: Default::default(),
+        };
+        self.rows.truncate(1);
+        let line = &mut self.rows[0];
+        line.retain(|t| matches!(t.kind, Kind::StateIcon | Kind::HarnessLogo(..)));
+        let (model, effort) = review_tree::details(self.agent);
+        line.push(item(Kind::Agent(review_tree::capitalized(role))));
+        if !grouped {
+            line.push(item(Kind::Workspace(self.workspace.label.clone())));
+        }
+        let mut details = vec![item(Kind::Agent(model))];
+        if let Some(level) = effort {
+            details.push(item(Kind::Custom(level)));
+        }
+        self.rows.push(details);
+    }
+
+    // Rows have already been ordered for keyboard and mouse navigation.
+    fn connect_reviews(group: &mut [Self]) {
+        if !group
+            .iter()
+            .any(|row| review_tree::parent(row.agent).is_some())
+        {
+            return;
+        }
+        let mut last = HashMap::new();
+        for (index, row) in group.iter().enumerate() {
+            if let Some(parent) = review_tree::parent(row.agent) {
+                last.insert(parent, index);
+            }
+        }
+        let mut ancestors = Vec::new();
+        for (index, row) in group.iter_mut().enumerate() {
+            let parent = review_tree::parent(row.agent);
+            while ancestors.last().is_some_and(|(id, _)| Some(*id) != parent) {
+                ancestors.pop();
+            }
+            if let Some(parent) = parent.filter(|_| !ancestors.is_empty()) {
+                for (_, continues) in &ancestors[ancestors.len().saturating_sub(6).max(1)..] {
+                    row.branch.push_str(if *continues { "│  " } else { "   " });
+                }
+                row.branch.push_str(if last[&parent] == index {
+                    "└─ "
+                } else {
+                    "├─ "
+                });
+            }
+            if last.contains_key(row.pane_id) {
+                ancestors.push((row.pane_id, parent.is_some_and(|p| last[&p] != index)));
+            }
+        }
+    }
+
     fn same_group(&self, other: &Self) -> bool {
         self.workspace.workspace_id == other.workspace.workspace_id
             && self.endpoint.map(|e| &e.endpoint_id) == other.endpoint.map(|e| &e.endpoint_id)
@@ -197,10 +260,16 @@ pub(super) fn agent_layout(
     let grouped = config.agent_panel_sort == crate::config::AgentPanelSortConfig::Spaces
         && agent_view_label.is_none()
         && body_height >= 3;
+    for row in rows.iter_mut().filter(|row| row.default_rows) {
+        if let Some(role) = review_tree::role(row.agent) {
+            row.show_role(role, grouped);
+        }
+    }
     let mut gaps = vec![config.agents.row_gap; rows.len()];
     if grouped {
         let mut end = 0;
         for group in rows.chunk_by_mut(AgentRow::same_group) {
+            AgentRow::connect_reviews(group);
             let count = group.len();
             for row in group {
                 row.group_size = count;
@@ -476,6 +545,8 @@ pub(super) fn agent_row<'a>(
         workspace,
         endpoint,
         group_size: 0,
+        agent,
+        branch: String::new(),
         status: agent.agent_status,
         focused: agent.focused,
         rows,
@@ -521,16 +592,38 @@ fn render_agent_row(
     };
     for (index, tokens) in rows.iter().take(rect.height as usize).enumerate() {
         let indent = if index == 0 { 1 } else { 3 };
-        let mut spans = vec![ratatui::text::Span::raw(" ".repeat(indent))];
+        let mut spans = vec![ratatui::text::Span::raw(" ")];
+        let width = display_width(&row.branch);
+        let branch_width = width.min(rect.width.saturating_sub(3) as usize);
+        if branch_width > 0 {
+            let branch = row
+                .branch
+                .chars()
+                .skip(width - branch_width)
+                .map(|ch| match (index, ch) {
+                    (0, _) => ch,
+                    (_, '├' | '│') => '│',
+                    _ => ' ',
+                })
+                .collect::<String>();
+            spans.push(ratatui::text::Span::styled(branch, secondary));
+        }
+        if index > 0 {
+            spans.push(ratatui::text::Span::raw("  "));
+        }
         spans.extend(crate::ui::resolved_token_spans(
             tokens,
             icon,
             status_style,
             name_style,
-            secondary,
+            if row.default_rows && index == 0 && review_tree::role(row.agent).is_some() {
+                name_style
+            } else {
+                secondary
+            },
             secondary,
             palette,
-            rect.width.saturating_sub(indent as u16) as usize,
+            rect.width.saturating_sub((indent + branch_width) as u16) as usize,
         ));
         Paragraph::new(Line::from(spans)).style(row_style).render(
             Rect::new(rect.x, rect.y + index as u16, rect.width, 1),
