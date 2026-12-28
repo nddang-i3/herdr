@@ -212,3 +212,106 @@ fn agent_projection_clap_relations_and_help_before_transport() {
         );
     }
 }
+
+#[test]
+fn handoff_review_preserves_explicit_targets_and_constraints() {
+    let cwd = std::env::current_dir().unwrap();
+    let path = cwd.to_str().unwrap();
+    let args = [
+        "handoff-review",
+        "claude",
+        "--model",
+        "opus",
+        "--effort",
+        "high",
+        "--worktree",
+        path,
+        "--branch",
+        "feature",
+        "--base",
+        "master",
+        "--intent",
+        "Fix the cache",
+        "--constraint",
+        "Keep the API",
+    ];
+    let Operation::HandoffReview(review) = parse(&args).unwrap() else {
+        panic!("expected a review handoff")
+    };
+    assert_eq!(review.kind, "claude");
+    assert_eq!(review.model.as_deref(), Some("opus"));
+    assert_eq!(review.effort.as_deref(), Some("high"));
+    assert_eq!(review.worktree, path);
+    assert_eq!(
+        review.target,
+        crate::api::schema::ReviewTarget::Branch {
+            branch: "feature".into(),
+            base: "master".into(),
+        }
+    );
+    assert_eq!(
+        review.intent,
+        ["Fix the cache", "**Constraint** Keep the API"]
+    );
+
+    let legacy = [
+        "handoff-review",
+        "--kind",
+        "codex",
+        "--worktree",
+        path,
+        "--commit",
+        "ab12cd",
+        "--intent",
+        "Simplify formatting",
+        "--intent",
+        "Preserve zero",
+    ];
+    let Operation::HandoffReview(review) = parse(&legacy).unwrap() else {
+        panic!("expected a review handoff")
+    };
+    assert_eq!(review.kind, "codex");
+    assert_eq!(review.intent, ["Simplify formatting", "Preserve zero"]);
+    assert_eq!(
+        review.target,
+        crate::api::schema::ReviewTarget::Commit {
+            commit: "ab12cd".into()
+        }
+    );
+}
+
+#[test]
+fn handoff_review_rejects_ambiguous_targets_and_invalid_packets() {
+    let common = [
+        "handoff-review",
+        "agy",
+        "--uncommitted",
+        "--intent",
+        "Simplify",
+    ];
+    for suffix in [
+        &["--constraint", "Keep behavior", "--base", "main"][..],
+        &["--constraint", "Keep behavior", "--branch", "other"],
+        &["--constraint", "Keep behavior", "--kind", "codex"],
+        &["--constraint", "  "],
+        &["--constraint", "Keep behavior\nAsk: extra"],
+        &[
+            "--intent",
+            "two",
+            "--intent",
+            "three",
+            "--intent",
+            "four",
+            "--intent",
+            "five",
+            "--constraint",
+            "six",
+        ],
+        &[],
+    ] {
+        assert!(
+            parse(&[&common[..], suffix].concat()).is_err(),
+            "{suffix:?}"
+        );
+    }
+}

@@ -3,7 +3,7 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=codex
-# HERDR_INTEGRATION_VERSION=10
+# HERDR_INTEGRATION_VERSION=11
 
 set -eu
 
@@ -95,4 +95,17 @@ try:
     client.close()
 except Exception:
     pass
+
+# Only role-bearing handoffs need the resolved name behind a model alias.
+model = hook_input.get("model")
+if os.environ.get("HERDR_AGENT_ROLE") and isinstance(model, str) and model.strip():
+    import subprocess
+    try:
+        subprocess.run(
+            [os.environ["HERDR_BIN_PATH"], "pane", "report-metadata", os.environ["HERDR_PANE_ID"],
+             "--source", "herdr:codex", "--seq", str(report_seq), "--token", "model=" + model],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.5,
+        )
+    except (KeyError, OSError, ValueError, subprocess.TimeoutExpired):
+        pass
 PY

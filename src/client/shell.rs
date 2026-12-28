@@ -5,6 +5,7 @@ mod agent_sidebar;
 mod aggregate_navigation;
 mod chat_blocks;
 mod machine_diagnostics;
+mod review_tree;
 mod workspace_navigation;
 use workspace_navigation::{PendingWorkspaceHighlight, WorkspaceNavigationTarget};
 mod composition;

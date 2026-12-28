@@ -3,7 +3,7 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=antigravity_cli
-# HERDR_INTEGRATION_VERSION=4
+# HERDR_INTEGRATION_VERSION=5
 
 # Session-only: this hook reports the Antigravity conversation so Herdr can
 # resume the pane. Lifecycle state comes from Herdr's screen detection.
@@ -72,6 +72,19 @@ try:
         client.recv(4096)
 except Exception:
     pass
+
+# Only role-bearing handoffs need the resolved name behind a model alias.
+model = text("modelId") or text("model")
+if os.environ.get("HERDR_AGENT_ROLE") and isinstance(model, str) and model.strip():
+    import subprocess
+    try:
+        subprocess.run(
+            [os.environ["HERDR_BIN_PATH"], "pane", "report-metadata", os.environ["HERDR_PANE_ID"],
+             "--source", "herdr:antigravity_cli", "--seq", str(seq), "--token", "model=" + model],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.5,
+        )
+    except (KeyError, OSError, ValueError, subprocess.TimeoutExpired):
+        pass
 ' 2>/dev/null || true
 
 emit_and_exit
