@@ -292,7 +292,7 @@ fn validate_machine_command(args: &[String]) -> Result<(), String> {
     let command = args.get(1).map(String::as_str).unwrap_or_default();
     let subcommand = args.get(2).map(String::as_str).unwrap_or_default();
     let supported = match command {
-        "workspace" | "worktree" | "tab" | "pane" | "notification" => true,
+        "workspace" | "worktree" | "tab" | "pane" | "notification" | "preview" => true,
         "agent" => {
             subcommand != "attach"
                 && !(subcommand == "explain"
@@ -462,6 +462,7 @@ mod tests {
             &["agent", "list"][..],
             &["agent", "wait", "w4:p1"],
             &["pane", "split", "w4:p1", "--direction", "right"],
+            &["preview", "/tmp/demo.mp4"],
             &["workspace", "list"],
             &["worktree", "create", "--branch", "feature"],
             &["tab", "list"],

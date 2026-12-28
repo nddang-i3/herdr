@@ -299,6 +299,8 @@ impl HeadlessServer {
                 | Method::PaneSplit(_)
                 | Method::PaneSwap(_)
                 | Method::PaneZoom(_)
+                // mpv needs the controller’s pixel dimensions before the first frame.
+                | Method::PreviewOpen(_)
                 | Method::TabClose(_)
                 | Method::TabCreate(_)
                 | Method::TabFocus(_)

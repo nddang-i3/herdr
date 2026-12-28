@@ -650,3 +650,75 @@ fn pane_read_rejects_invalid_value_with_usage_error() {
     assert!(stderr.contains("invalid value 'bogus' for '--source <SOURCE>'"));
     assert!(!stderr.contains("Error: Custom"));
 }
+
+#[test]
+fn preview_uses_a_temporary_popup_and_passes_the_path_literally() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = unique_test_dir();
+    let socket = base.join("herdr.sock");
+    let bin = base.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let mpv = bin.join("mpv");
+    fs::write(
+        &mpv,
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "$0.args"
+exec /bin/cat
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mpv, fs::Permissions::from_mode(0o755)).unwrap();
+    let herdr = spawn_herdr_with_path(
+        &base.join("config"),
+        &base.join("runtime"),
+        &socket,
+        Some(&bin),
+    );
+    wait_for_socket(&socket, Duration::from_secs(5));
+    run_cli_json(&socket, &["workspace", "create", "--focus"]);
+    let layout = || pane_topology_snapshot(&run_cli_json(&socket, &["pane", "list"]));
+    let before = layout();
+
+    for file in [".", "missing.png"] {
+        let bad = run_cli_in_dir(&socket, &["preview", file], &base);
+        assert!(!bad.status.success());
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid_path"));
+    }
+    let name = "-test $(echo hello) 'frame'.png";
+    let path = base.join(name);
+    fs::write(&path, b"fixture").unwrap();
+    let open = || run_cli_in_dir(&socket, &["preview", "--", name], &base);
+    let result = open();
+    assert!(result.status.success(), "{result:?}");
+    let argv = bin.join("mpv.args");
+    assert!(wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        || {
+            fs::read_to_string(&argv)
+                .is_ok_and(|args| args.ends_with(&format!("--\n{}\n", path.display())))
+        }
+    ));
+    let args = fs::read_to_string(argv).unwrap();
+    assert!(args.lines().any(|arg| arg == "--vo=kitty"));
+    assert!(args
+        .lines()
+        .any(|arg| arg == "--input-conf=memory://ESC quit"));
+    assert_eq!(layout(), before);
+    let busy = open();
+    assert!(!busy.status.success());
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("popup_already_open"));
+    let close = send_request(
+        &socket,
+        r#"{"id":"close","method":"popup.close","params":{}}"#,
+    );
+    assert_eq!(close["result"]["type"], "ok");
+    assert_eq!(layout(), before);
+    fs::remove_file(mpv).unwrap();
+    let missing = open();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("player_not_found"));
+    assert_eq!(layout(), before);
+    cleanup_spawned_herdr(herdr, base);
+}
