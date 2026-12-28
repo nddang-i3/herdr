@@ -4,7 +4,7 @@ use ratatui::style::Color::Rgb;
 const GREY: u32 = 0x02363737;
 const TEXT: u32 = 0x02e4e6e7;
 
-fn terminal(width: u16, height: u16, bytes: &[u8]) -> PaneSurfaceFrame {
+pub(super) fn terminal(width: u16, height: u16, bytes: &[u8]) -> PaneSurfaceFrame {
     let pane = crate::pane::PaneRuntime::test_with_screen_bytes(width, height, bytes);
     let mut term =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
@@ -16,7 +16,7 @@ fn terminal(width: u16, height: u16, bytes: &[u8]) -> PaneSurfaceFrame {
     data
 }
 
-fn chat(kind: &str, data: PaneSurfaceFrame) -> ClientShellState {
+pub(super) fn chat(kind: &str, data: PaneSurfaceFrame) -> ClientShellState {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
     let mut snap = snapshot();
     let mut agent = endpoints::agent("test", AgentStatus::Idle, 1);
@@ -36,8 +36,8 @@ fn row(frame: &FrameData, rect: Rect, y: u16) -> &[crate::protocol::CellData] {
     &frame.cells[start..start + usize::from(rect.width)]
 }
 
-const AGY: &str = "\r\n\x1b[38;2;228;230;231;1m> A prompt\x1b[m\r\n\x1b[38;2;228;230;231;1m  continued\x1b[m\r\n\r\n  \x1b[38;2;228;230;231mOK\x1b[m\r\n\x1b[38;2;81;223;255m>\x1b[m editing";
-const CLAUDE: &str = "\r\n\x1b[48;2;38;40;41;38;2;162;167;171m❯ \x1b[38;2;228;230;231mA prompt      \x1b[m\r\n\x1b[48;2;38;40;41m  \x1b[38;2;228;230;231mcontinued     \x1b[m\r\n\r\n● OK\r\n❯ editing";
+pub(super) const AGY: &str = "\r\n\x1b[38;2;228;230;231;1m> A prompt\x1b[m\r\n\x1b[38;2;228;230;231;1m  continued\x1b[m\r\n\r\n  \x1b[38;2;228;230;231mOK\x1b[m\r\n\x1b[38;2;81;223;255m>\x1b[m editing";
+pub(super) const CLAUDE: &str = "\r\n\x1b[48;2;38;40;41;38;2;162;167;171m❯ \x1b[38;2;228;230;231mA prompt      \x1b[m\r\n\x1b[48;2;38;40;41m  \x1b[38;2;228;230;231mcontinued     \x1b[m\r\n\r\n● OK\r\n❯ editing";
 
 #[tokio::test]
 async fn graphite_blocks_pad_sent_text_and_preserve_replies_composer_and_source() {

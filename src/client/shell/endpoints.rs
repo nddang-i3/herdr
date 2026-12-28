@@ -588,6 +588,7 @@ impl ClientShellState {
                 .acknowledge_surface(&mut snapshot, surface, self.outer_focused);
         }
         let previous = self.endpoints[index].snapshot.as_deref();
+        task_tabs::project(&mut snapshot, previous);
         let mut next_recency = self
             .endpoints
             .iter()

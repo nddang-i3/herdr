@@ -34,6 +34,7 @@ mod scroll;
 mod settings;
 mod state;
 mod surface_patch;
+mod task_tabs;
 mod text_editor;
 mod word_selection;
 mod worktrees;

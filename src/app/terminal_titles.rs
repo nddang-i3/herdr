@@ -7,10 +7,14 @@ use crate::layout::PaneId;
 pub(crate) struct TerminalTitleChanges {
     pub(crate) raw_changed: bool,
     pub(crate) stripped_changed: bool,
+    pub(crate) task_tab_changed: bool,
 }
 
 impl App {
-    pub(crate) fn terminal_title_sidebar_changed(&self, changes: &TerminalTitleChanges) -> bool {
+    pub(crate) fn terminal_title_ui_changed(&self, changes: &TerminalTitleChanges) -> bool {
+        if changes.task_tab_changed {
+            return true;
+        }
         let config = &self.state.sidebar_agents;
         std::iter::once(&config.rows)
             .chain(config.rows_by_agent.values())
@@ -26,7 +30,7 @@ impl App {
     pub(crate) fn sync_pending_terminal_titles(&mut self) -> TerminalTitleChanges {
         let sources = self.render_dirty.pending_terminal_title_sources();
         let changes = self.sync_terminal_titles(&sources);
-        if self.terminal_title_sidebar_changed(&changes) {
+        if self.terminal_title_ui_changed(&changes) {
             self.render_dirty.request_generic();
             self.render_notify.notify_one();
         }
@@ -65,6 +69,13 @@ impl App {
             changes.raw_changed |= change.raw_changed;
             changes.stripped_changed |= change.stripped_changed;
             if change.stripped_changed {
+                // A task title can arrive without any accompanying screen output.
+                if matches!(terminal.effective_agent_label(), Some("codex" | "claude")) {
+                    let ws = &self.state.workspaces[ws_idx];
+                    changes.task_tab_changed |= ws
+                        .find_tab_index_for_pane(pane_id)
+                        .is_some_and(|index| ws.tabs[index].is_auto_named());
+                }
                 publish.push((ws_idx, pane_id));
             }
         }
@@ -115,6 +126,7 @@ mod tests {
             TerminalTitleChanges {
                 raw_changed: true,
                 stripped_changed: true,
+                task_tab_changed: true,
             }
         );
         let pane = app.pane_info(0, pane_id).unwrap();
@@ -136,6 +148,7 @@ mod tests {
             TerminalTitleChanges {
                 raw_changed: true,
                 stripped_changed: false,
+                task_tab_changed: false,
             }
         );
         let pane = app.pane_info(0, pane_id).unwrap();
@@ -144,11 +157,14 @@ mod tests {
         assert_eq!(pane.revision, 1);
         assert_eq!(pane_updated_events(&event_hub), 1);
 
+        app.state.workspaces[0].tabs[0].set_custom_name("Pinned".into());
         app.terminal_runtimes
             .get(&terminal_id)
             .unwrap()
             .test_process_pty_bytes(b"\x1b]0;Done reviewing\x07");
-        assert!(app.sync_terminal_titles(&sources).stripped_changed);
+        let changes = app.sync_terminal_titles(&sources);
+        assert!(changes.stripped_changed);
+        assert!(!changes.task_tab_changed);
         assert_eq!(pane_updated_events(&event_hub), 2);
 
         app.terminal_runtimes
@@ -220,8 +236,8 @@ mod tests {
             raw_changed: true,
             ..TerminalTitleChanges::default()
         };
-        assert!(!app.terminal_title_sidebar_changed(&spinner_only));
-        assert!(app.terminal_title_sidebar_changed(&TerminalTitleChanges {
+        assert!(!app.terminal_title_ui_changed(&spinner_only));
+        assert!(app.terminal_title_ui_changed(&TerminalTitleChanges {
             stripped_changed: true,
             ..TerminalTitleChanges::default()
         }));
@@ -230,7 +246,7 @@ mod tests {
             "claude".into(),
             vec![vec![crate::config::AgentSidebarToken::TerminalTitle]],
         );
-        assert!(app.terminal_title_sidebar_changed(&spinner_only));
+        assert!(app.terminal_title_ui_changed(&spinner_only));
     }
 
     fn pane_updated_events(event_hub: &crate::api::EventHub) -> usize {

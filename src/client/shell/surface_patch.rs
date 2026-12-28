@@ -300,6 +300,10 @@ impl ClientShellState {
             self.set_pane_surface(next);
             None
         };
+        if composed_patch.is_some() && self.learn_task_tab() {
+            // The tab strip changed outside the patched pane rows.
+            return ClientPaneSurfacePatchOutcome::Applied(None);
+        }
         ClientPaneSurfacePatchOutcome::Applied(composed_patch)
     }
 }

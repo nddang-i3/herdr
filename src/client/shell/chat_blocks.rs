@@ -30,27 +30,38 @@ fn blocks<'a>(
 ) -> impl Iterator<Item = Block> + 'a {
     config.chat_block_bg.into_iter().flat_map(move |bg| {
         panes.iter().filter_map(move |pane| {
-            let area = pane.inner_rect;
-            if area.width < 3 || area.height == 0 {
-                return None;
-            }
-            let agent = snapshot.agents.iter().find(|a| a.pane_id == pane.pane_id)?;
-            let agent = crate::detect::parse_canonical_agent_label(agent.agent.as_deref()?)?;
-            if !matches!(agent, Agent::Claude | Agent::Antigravity) {
-                return None;
-            }
-            Some(Block {
-                area,
-                agent,
-                text: color_to_u32(config.palette.text),
-                background: color_to_u32(bg),
-                claude: [config.palette.surface0, config.palette.surface1].map(color_to_u32),
-            })
+            let block = Block::for_pane(config, snapshot, pane, bg)?;
+            // Codex draws its own message blocks.
+            (block.agent != Agent::Codex).then_some(block)
         })
     })
 }
 
 impl Block {
+    fn for_pane(
+        config: &ClientShellConfig,
+        snapshot: &ClientShellSnapshot,
+        pane: &PaneSurfacePane,
+        bg: ratatui::style::Color,
+    ) -> Option<Self> {
+        let area = pane.inner_rect;
+        if area.width < 3 || area.height == 0 {
+            return None;
+        }
+        let agent = snapshot.agents.iter().find(|a| a.pane_id == pane.pane_id)?;
+        let agent = crate::detect::parse_canonical_agent_label(agent.agent.as_deref()?)?;
+        if !matches!(agent, Agent::Claude | Agent::Antigravity | Agent::Codex) {
+            return None;
+        }
+        Some(Self {
+            area,
+            agent,
+            text: color_to_u32(config.palette.text),
+            background: color_to_u32(bg),
+            claude: [config.palette.surface0, config.palette.surface1].map(color_to_u32),
+        })
+    }
+
     fn line<'a>(&self, frame: &'a FrameData, y: u16) -> Option<&'a [CellData]> {
         let r = self.area;
         if r.x.checked_add(r.width)? > frame.width || y >= frame.height {
@@ -82,6 +93,13 @@ impl Block {
                                 || c.skip
                                 || (c.fg == self.text && c.modifier == Modifier::BOLD.bits()))
                     })
+            }
+            Agent::Codex => {
+                prefix == "›"
+                    && first.bg == self.background
+                    && first.fg == self.text
+                    && first.modifier & Modifier::BOLD.bits() != 0
+                    && cells.iter().all(|c| c.skip || c.bg == self.background)
             }
             Agent::Claude => {
                 (prefix == "❯" || (continuation && prefix == " "))
@@ -259,4 +277,41 @@ impl Previous {
             }
         }
     }
+}
+
+/// Only sent messages qualify. In particular, never copy draft input into the tab strip.
+pub(super) fn first_prompt(
+    config: &ClientShellConfig,
+    snapshot: &ClientShellSnapshot,
+    surface: &PaneSurfaceFrame,
+    pane_id: &str,
+) -> Option<String> {
+    let pane = surface.panes.iter().find(|p| p.pane_id == pane_id)?;
+    if pane
+        .scroll
+        .as_ref()
+        .is_some_and(|s| s.offset_from_bottom > 0)
+    {
+        return None;
+    }
+    let block = Block::for_pane(config, snapshot, pane, config.chat_block_bg?)?;
+    let end = block
+        .area
+        .y
+        .saturating_add(block.area.height)
+        .min(surface.frame.height);
+    for y in block.area.y..end {
+        let line = block.line(&surface.frame, y)?;
+        if block.message(line, false) {
+            let text: String = line[2..]
+                .iter()
+                .filter(|c| !c.skip)
+                .map(|c| c.symbol.as_str())
+                .collect();
+            if !text.trim().is_empty() && !text.trim_start().starts_with('/') {
+                return Some(text);
+            }
+        }
+    }
+    None
 }
