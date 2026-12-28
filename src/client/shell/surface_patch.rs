@@ -208,6 +208,9 @@ impl ClientShellState {
             let (cols, rows) = self.last_composed_size.unwrap_or_default();
             self.layout(cols, rows).pane_surface
         });
+        // While the old surface is clipped, its offscreen rows cannot be used
+        // to infer visible prompt margins. Recompose until the resize lands.
+        let fast_path_area = fast_path_area.filter(|area| current.frame.height <= area.height);
         let composed_patch = if let Some(area) = fast_path_area {
             let blocks = chat_blocks::before_patch(
                 &self.config,

@@ -232,3 +232,126 @@ async fn chat_render_scale_profile() {
         }
     }
 }
+
+#[tokio::test]
+async fn chat_padding_is_paired_when_neighbors_or_viewport_edges_limit_space() {
+    for (kind, ansi) in [("claude", CLAUDE), ("agy", AGY)] {
+        let prompt = ansi.lines().nth(1).unwrap();
+        let wrapped = ansi.lines().nth(2).unwrap();
+        for text in [prompt.to_string(), format!("{prompt}\r\n{wrapped}")] {
+            for (above, below, padded) in [
+                (Some(""), Some(""), true),
+                (Some(""), Some("⡿ Generating"), false),
+                (Some("● reply"), Some(""), false),
+                (None, Some(""), false),
+                (Some(""), None, false),
+            ] {
+                let mut lines = Vec::new();
+                lines.extend(above);
+                lines.extend(text.lines());
+                lines.extend(below);
+                let h = lines.len() as u16;
+                let data = terminal(16, h, lines.join("\r\n").as_bytes());
+                let mut state = chat(kind, data.clone());
+                let out = state.compose(100, 30).unwrap();
+                for y in 0..h {
+                    let line = row(&out, state.hits.panes[0].inner_rect, y);
+                    let outside = (y == 0 && above.is_some()) || (y + 1 == h && below.is_some());
+                    if outside && !padded {
+                        assert_eq!(
+                            line,
+                            row(&data.frame, Rect::new(0, 0, 16, h), y),
+                            "{kind} above={above:?} below={below:?} y={y}"
+                        );
+                    } else {
+                        assert!(
+                            line.iter().all(|c| c.bg == GREY),
+                            "{kind} above={above:?} below={below:?} y={y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_padding_tracks_spinner_patches_on_both_sides_of_wrapped_text() {
+    use crate::protocol::{PaneSurfacePatch, PaneSurfacePatchRow};
+    for (kind, ansi) in [("agy", AGY), ("claude", CLAUDE)] {
+        let data = terminal(16, 6, ansi.as_bytes());
+        let mut state = chat(kind, data.clone());
+        let mut before = state.compose(100, 30).unwrap().frame;
+        let rect = state.hits.panes[0].inner_rect;
+        for (step, symbol) in ["⡿", " "].into_iter().enumerate() {
+            let mut cell = data.frame.cells[48].clone();
+            cell.symbol = symbol.into();
+            let patch = PaneSurfacePatch {
+                boot_id: data.boot_id.clone(),
+                projection_revision: 1,
+                base_surface_revision: step as u64 + 1,
+                surface_revision: step as u64 + 2,
+                rows: vec![PaneSurfacePatchRow {
+                    x: 0,
+                    y: 3,
+                    cells: vec![cell],
+                }],
+                panes: data.panes.clone(),
+                cursor: None,
+            };
+            let ClientPaneSurfacePatchOutcome::Applied(Some(patch)) =
+                state.apply_pane_surface_patch(patch)
+            else {
+                panic!("expected retained patch")
+            };
+            let out = apply_composed_surface_patch(&before, patch).unwrap();
+            for y in [0, 3] {
+                assert_eq!(
+                    row(&out, rect, y)[0].bg,
+                    if step == 0 { 0 } else { GREY },
+                    "{kind} step={step}, y={y}"
+                );
+            }
+            assert_eq!(row(&out, rect, 3)[0].symbol, symbol);
+            assert_eq!(out.cells, state.compose(100, 30).unwrap().cells);
+            before = out;
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_padding_respects_the_visible_height_during_resize() {
+    for (kind, ansi) in [("agy", AGY), ("claude", CLAUDE)] {
+        let mut state = chat(kind, terminal(16, 6, ansi.as_bytes()));
+        let height = (3..=6)
+            .find(|&h| state.layout(100, h).pane_surface.height == 3)
+            .unwrap();
+        for (rows, padded) in [(30, true), (height, false), (30, true)] {
+            let out = state.compose(100, rows).unwrap();
+            let rect = state.hits.panes[0].inner_rect;
+            assert_eq!(
+                row(&out, rect, 0)[0].bg,
+                if padded { GREY } else { 0 },
+                "{kind} height={rows}"
+            );
+            assert_eq!(row(&out, rect, 2)[0].bg, GREY);
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_padding_keeps_the_separator_between_adjacent_prompts() {
+    for (kind, ansi) in [("agy", AGY), ("claude", CLAUDE)] {
+        let prompt = ansi.lines().nth(1).unwrap();
+        let lines = format!("\r\n{prompt}\r\n\r\n{prompt}\r\n");
+        let mut state = chat(kind, terminal(16, 5, lines.as_bytes()));
+        let out = state.compose(100, 30).unwrap();
+        let rect = state.hits.panes[0].inner_rect;
+        for y in 0..5 {
+            assert_eq!(
+                row(&out, rect, y)[0].bg,
+                if y == 1 || y == 3 { GREY } else { 0 }
+            );
+        }
+    }
+}

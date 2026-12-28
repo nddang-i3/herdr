@@ -110,25 +110,42 @@ impl Block {
     fn rows<'a>(&'a self, frame: &'a FrameData) -> impl Iterator<Item = (u16, Row)> + 'a {
         let top = self.area.y;
         let end = top.saturating_add(self.area.height).min(frame.height);
-        let mut previous = false;
+        let line = |y| self.line(frame, y).unwrap_or_default();
+        let mut body_end = top;
+        let mut bottom_padding = None;
         (top..end).map(move |y| {
-            let cells = self.line(frame, y).unwrap_or_default();
-            let message = self.message(cells, previous || y == top);
-            let style = if message {
-                Row::Message
-            } else if (previous && self.padding(cells, false))
-                || (y + 1 < end
-                    && self
-                        .line(frame, y + 1)
-                        .is_some_and(|next| self.message(next, false))
-                    && self.padding(cells, true))
-            {
-                Row::Padding
+            if y < body_end {
+                return (y, Row::Message);
+            }
+            if bottom_padding == Some(y) {
+                return (y, Row::Padding);
+            }
+
+            // Look ahead from a possible top margin through the entire prompt.
+            // A spinner, reply or pane edge on either side rules out both margins.
+            let first = if self.message(line(y), y == top) {
+                y
+            } else if y + 1 < end && self.message(line(y + 1), false) {
+                y + 1
             } else {
-                Row::Plain
+                return (y, Row::Plain);
             };
-            previous = message;
-            (y, style)
+            // Never borrow the only separator between two prompts.
+            let shared = body_end == y && y > top;
+            body_end = first + 1;
+            while body_end < end && self.message(line(body_end), true) {
+                body_end += 1;
+            }
+            if first == y {
+                return (y, Row::Message);
+            }
+            let paired = !shared
+                && body_end < end
+                && self.padding(line(y), true)
+                && self.padding(line(body_end), false)
+                && (body_end + 1 == end || !self.message(line(body_end + 1), false));
+            bottom_padding = paired.then_some(body_end);
+            (y, if paired { Row::Padding } else { Row::Plain })
         })
     }
 
@@ -155,14 +172,19 @@ pub(super) fn compose(
     area: Rect,
     frame: &mut FrameData,
 ) {
-    for block in blocks(config, snapshot, &surface.panes) {
+    for mut block in blocks(config, snapshot, &surface.panes) {
+        // The retained frame can be taller than the viewport during a resize.
+        block.area.height = block
+            .area
+            .height
+            .min(area.height.saturating_sub(block.area.y));
         let left = block.area.x;
         let width = block.area.width.min(area.width.saturating_sub(left));
         if width == 0 {
             continue;
         }
         for (y, style) in block.rows(&surface.frame) {
-            if style == Row::Plain || y >= area.height {
+            if style == Row::Plain {
                 continue;
             }
             let start =
