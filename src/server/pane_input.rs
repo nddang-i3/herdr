@@ -122,7 +122,8 @@ pub(super) fn apply_terminal_attach_scroll(
             row: row.unwrap_or(0),
         },
         modifiers,
-    )
+    )?;
+    Ok(())
 }
 
 fn apply_scroll(
@@ -132,7 +133,7 @@ fn apply_scroll(
     lines: u16,
     position: crate::input::mouse::Position,
     modifiers: u8,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let wheel_kind = match direction {
         AttachScrollDirection::Up => MouseEventKind::ScrollUp,
         AttachScrollDirection::Down => MouseEventKind::ScrollDown,
@@ -146,9 +147,10 @@ fn apply_scroll(
                 AttachScrollDirection::Up => runtime.scroll_up(lines.max(1) as usize),
                 AttachScrollDirection::Down => runtime.scroll_down(lines.max(1) as usize),
             }
-            return Ok(());
+            return Ok(false);
         }
-        return apply_terminal_attach_input(runtime, input);
+        apply_terminal_attach_input(runtime, input)?;
+        return Ok(true);
     }
 
     match runtime.wheel_routing() {
@@ -166,22 +168,26 @@ fn apply_scroll(
             runtime
                 .try_send_bytes(Bytes::from(bytes))
                 .map_err(|err| format!("terminal attach mouse wheel input failed: {err}"))?;
+            Ok(true)
         }
         Some(crate::pane::WheelRouting::AlternateScroll) => {
             runtime.scroll_reset();
             let Some(bytes) = runtime.encode_alternate_scroll(wheel_kind) else {
-                return Ok(());
+                return Ok(false);
             };
             runtime
                 .try_send_bytes(Bytes::from(bytes))
                 .map_err(|err| format!("terminal attach alternate scroll input failed: {err}"))?;
+            Ok(true)
         }
-        Some(crate::pane::WheelRouting::HostScroll) | None => match direction {
-            AttachScrollDirection::Up => runtime.scroll_up(lines.max(1) as usize),
-            AttachScrollDirection::Down => runtime.scroll_down(lines.max(1) as usize),
-        },
+        Some(crate::pane::WheelRouting::HostScroll) | None => {
+            match direction {
+                AttachScrollDirection::Up => runtime.scroll_up(lines.max(1) as usize),
+                AttachScrollDirection::Down => runtime.scroll_down(lines.max(1) as usize),
+            }
+            Ok(false)
+        }
     }
-    Ok(())
 }
 
 pub(super) fn apply_terminal_attach_input(
@@ -268,14 +274,16 @@ pub(super) fn apply_client_terminal_input_events(
                     } else {
                         AttachScrollDirection::Down
                     };
-                    apply_scroll(
+                    if apply_scroll(
                         runtime,
                         AttachScrollSource::Wheel,
                         direction,
                         (*lines).max(1),
                         position,
                         modifiers.bits(),
-                    )?;
+                    )? {
+                        *keyboard_forwarded = true;
+                    }
                     continue;
                 }
                 MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => runtime
@@ -293,6 +301,7 @@ pub(super) fn apply_client_terminal_input_events(
             if !bytes.is_empty() {
                 if kind != MouseEventKind::Moved {
                     runtime.scroll_reset();
+                    *keyboard_forwarded = true;
                 }
                 runtime
                     .try_send_bytes(Bytes::from(bytes))

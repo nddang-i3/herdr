@@ -501,6 +501,8 @@ impl HeadlessServer {
                 needs_render = true;
                 needs_full_render = true;
                 crate::render_prof::event("full_render_cause.server_events");
+            } else if self.app.render_dirty.is_pending() {
+                needs_render = true;
             }
             if self.should_quit.load(Ordering::Acquire) {
                 continue;
@@ -683,6 +685,8 @@ impl HeadlessServer {
                     if self.handle_server_event_with_render_impact(ev) == RenderImpact::Full {
                         needs_render = true;
                         needs_full_render = true;
+                    } else if self.app.render_dirty.is_pending() {
+                        needs_render = true;
                     }
                 }
                 LoopEvent::RenderRequested => {
@@ -2439,21 +2443,28 @@ impl HeadlessServer {
                     return foreground_changed | geometry_changed;
                 };
                 let scroll_before = runtime.scroll_metrics();
-                let mut keyboard_forwarded = false;
+                let mut interactive_forwarded = false;
                 let input_result = apply_client_terminal_input_events(
                     runtime,
                     &events,
                     true,
-                    &mut keyboard_forwarded,
+                    &mut interactive_forwarded,
                 );
                 let scroll_changed = runtime.scroll_metrics() != scroll_before;
-                if keyboard_forwarded {
+                if interactive_forwarded || scroll_changed {
                     self.note_interactive_input(runtime_pane_id, Instant::now());
                 }
                 if let Err(err) = input_result {
                     warn!(client_id, pane_id, err = %err, "targeted client shell input failed");
                 }
-                foreground_changed | geometry_changed || scroll_changed
+                let retained_scroll = scroll_changed
+                    && !foreground_changed
+                    && !geometry_changed
+                    && self.app.state.popup_pane.is_none();
+                if retained_scroll && self.app.render_dirty.request_pty(runtime_pane_id) {
+                    self.app.render_notify.notify_one();
+                }
+                foreground_changed | geometry_changed || (scroll_changed && !retained_scroll)
             }
             ServerEvent::ClientShellPopupInput {
                 client_id,
