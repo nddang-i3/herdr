@@ -11,14 +11,19 @@ use crate::protocol::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Row {
     Plain,
+    Question,
     Message,
     Padding,
 }
+
+const CLAUDE_ANSWERED: &str = "● Answered Claude's questions:";
 
 struct Block {
     area: SurfaceRect,
     agent: Agent,
     text: u32,
+    blue: u32,
+    muted: u32,
     background: u32,
     claude: [u32; 2],
 }
@@ -57,6 +62,8 @@ impl Block {
             area,
             agent,
             text: color_to_u32(config.palette.text),
+            blue: color_to_u32(config.palette.blue),
+            muted: color_to_u32(config.palette.overlay0),
             background: color_to_u32(bg),
             claude: [config.palette.surface0, config.palette.surface1].map(color_to_u32),
         })
@@ -71,29 +78,26 @@ impl Block {
         frame.cells.get(start..start + usize::from(r.width))
     }
 
-    // Agy emits the same bold, colored two-column prefix on every wrapped row.
-    // Its editor and Markdown body do not style the indent this way.
     fn message(&self, cells: &[CellData], continuation: bool) -> bool {
         let [first, space, ..] = cells else {
             return false;
         };
         let prefix = first.symbol.as_str();
-        if space.symbol != " " {
-            return false;
-        }
         match self.agent {
             Agent::Antigravity => {
-                (prefix == ">" || (continuation && prefix == " "))
-                    && [first, space].iter().all(|c| {
-                        c.fg == self.text && c.bg == 0 && c.modifier == Modifier::BOLD.bits()
-                    })
-                    && cells.iter().all(|c| {
-                        c.bg == 0
-                            && (c.symbol == " "
-                                || c.skip
-                                || (c.fg == self.text && c.modifier == Modifier::BOLD.bits()))
-                    })
+                // Typed prompts keep the styled two-space indent. Selected options
+                // wrap flush left, sometimes with only a single character remaining.
+                // Only a real "> " prefix can start a new block or name a tab.
+                let user = |c: &CellData| c.fg == self.text && c.modifier == Modifier::BOLD.bits();
+                let starts = prefix == ">" && space.symbol == " " && user(space);
+                let wraps = continuation && (prefix != " " || user(space));
+                (starts || wraps)
+                    && user(first)
+                    && cells
+                        .iter()
+                        .all(|c| c.bg == 0 && (c.symbol == " " || c.skip || user(c)))
             }
+            _ if space.symbol != " " => false,
             Agent::Codex => {
                 prefix == "›"
                     && first.bg == self.background
@@ -125,45 +129,130 @@ impl Block {
         })
     }
 
+    // Agy prints a question before opening the picker. Its default-colour
+    // wrapped lines belong to the block only once a submitted answer follows.
+    fn agy_answer(&self, frame: &FrameData, start: u16, end: u16) -> Option<u16> {
+        for y in start..end {
+            let cells = self.line(frame, y)?;
+            if self.message(cells, false) {
+                return Some(y);
+            }
+            if cells
+                .iter()
+                .any(|c| c.bg != 0 || c.fg != 0 || c.modifier != 0)
+                || cells.iter().all(|c| c.symbol == " ")
+            {
+                break;
+            }
+        }
+        None
+    }
+
+    // Claude indents wrapped answers and subsequent questions by five columns.
+    fn claude_answer_line(&self, cells: &[CellData], first: bool) -> bool {
+        let Some((indent, text)) = cells.split_at_checked(5) else {
+            return false;
+        };
+        let prefix = if first {
+            indent[2].symbol == "⎿" && text.first().is_some_and(|c| c.symbol == "·")
+        } else {
+            indent.iter().all(|c| c.symbol == " ")
+        };
+        prefix
+            && text.iter().any(|c| c.symbol != " ")
+            && cells
+                .iter()
+                .all(|c| c.bg == 0 && (c.skip || c.symbol == " " || c.fg == self.muted))
+    }
+
+    // The range covers the answer or typed prompt. Rows between start and the
+    // range are the question, so a patch can repaint either part independently.
+    fn body(&self, frame: &FrameData, start: u16, end: u16) -> Option<std::ops::Range<u16>> {
+        if start >= end {
+            return None;
+        }
+        let line = self.line(frame, start)?;
+        let first = line.first()?;
+        let answer = match (self.agent, first.symbol.as_str()) {
+            (Agent::Antigravity, "?")
+                if first.fg == 0x0299ccff && first.modifier == Modifier::BOLD.bits() =>
+            {
+                self.agy_answer(frame, start + 1, end)?
+            }
+            (Agent::Claude, "●")
+                if first.fg == self.muted
+                    && line
+                        .iter()
+                        .flat_map(|c| c.symbol.chars())
+                        .take(CLAUDE_ANSWERED.chars().count())
+                        .eq(CLAUDE_ANSWERED.chars()) =>
+            {
+                let answer = start + 1;
+                let mut stop = answer;
+                while stop < end && self.claude_answer_line(self.line(frame, stop)?, stop == answer)
+                {
+                    stop += 1;
+                }
+                return (stop > answer).then_some(answer..stop);
+            }
+            _ if self.message(line, start == self.area.y) => start,
+            _ => return None,
+        };
+        let mut stop = answer + 1;
+        while stop < end && self.message(self.line(frame, stop)?, true) {
+            stop += 1;
+        }
+        Some(answer..stop)
+    }
+
     fn rows<'a>(&'a self, frame: &'a FrameData) -> impl Iterator<Item = (u16, Row)> + 'a {
         let top = self.area.y;
         let end = top.saturating_add(self.area.height).min(frame.height);
         let line = |y| self.line(frame, y).unwrap_or_default();
-        let mut body_end = top;
+        let mut body = top..top;
         let mut bottom_padding = None;
         (top..end).map(move |y| {
-            if y < body_end {
-                return (y, Row::Message);
-            }
             if bottom_padding == Some(y) {
                 return (y, Row::Padding);
             }
-
-            // Look ahead from a possible top margin through the entire prompt.
-            // A spinner, reply or pane edge on either side rules out both margins.
-            let first = if self.message(line(y), y == top) {
-                y
-            } else if y + 1 < end && self.message(line(y + 1), false) {
-                y + 1
-            } else {
-                return (y, Row::Plain);
-            };
-            // Never borrow the only separator between two prompts.
-            let shared = body_end == y && y > top;
-            body_end = first + 1;
-            while body_end < end && self.message(line(body_end), true) {
-                body_end += 1;
+            if y >= body.end {
+                // Never borrow the only separator between two prompts.
+                let shared = body.end == y && y > top;
+                if let Some(current) = self.body(frame, y, end) {
+                    body = current;
+                } else if let Some(next) = self.body(frame, y + 1, end) {
+                    body = next;
+                    if shared || !self.padding(line(y), true) {
+                        return (y, Row::Plain);
+                    }
+                    // Agy emits one adjacent question/answer pair per choice.
+                    // Give the entire group one pair of outer margins.
+                    let mut last = body.end;
+                    if body.start > y + 1 {
+                        while let Some(pair) = self.body(frame, last, end) {
+                            if pair.start == last {
+                                break;
+                            }
+                            last = pair.end;
+                        }
+                    }
+                    let paired = last < end
+                        && self.padding(line(last), false)
+                        && self.body(frame, last + 1, end).is_none();
+                    bottom_padding = paired.then_some(last);
+                    return (y, if paired { Row::Padding } else { Row::Plain });
+                } else {
+                    return (y, Row::Plain);
+                }
             }
-            if first == y {
-                return (y, Row::Message);
-            }
-            let paired = !shared
-                && body_end < end
-                && self.padding(line(y), true)
-                && self.padding(line(body_end), false)
-                && (body_end + 1 == end || !self.message(line(body_end + 1), false));
-            bottom_padding = paired.then_some(body_end);
-            (y, if paired { Row::Padding } else { Row::Plain })
+            (
+                y,
+                if y < body.start {
+                    Row::Question
+                } else {
+                    Row::Message
+                },
+            )
         })
     }
 
@@ -173,7 +262,9 @@ impl Block {
         }
         for cell in cells {
             cell.bg = self.background;
-            cell.fg = if style == Row::Padding && cell.symbol == "─" {
+            cell.fg = if style == Row::Question {
+                self.blue
+            } else if style == Row::Padding && cell.symbol == "─" {
                 self.background
             } else {
                 self.text
@@ -300,8 +391,16 @@ pub(super) fn first_prompt(
         .y
         .saturating_add(block.area.height)
         .min(surface.frame.height);
-    for y in block.area.y..end {
+    let mut y = block.area.y;
+    while y < end {
         let line = block.line(&surface.frame, y)?;
+        // A selected option uses the same "> " marker as a typed prompt.
+        if block.agent == Agent::Antigravity && line[0].symbol == "?" {
+            if let Some(answer) = block.body(&surface.frame, y, end) {
+                y = answer.end;
+                continue;
+            }
+        }
         if block.message(line, false) {
             let text: String = line[2..]
                 .iter()
@@ -312,6 +411,7 @@ pub(super) fn first_prompt(
                 return Some(text);
             }
         }
+        y += 1;
     }
     None
 }

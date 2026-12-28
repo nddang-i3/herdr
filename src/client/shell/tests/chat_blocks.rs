@@ -26,6 +26,8 @@ pub(super) fn chat(kind: &str, data: PaneSurfaceFrame) -> ClientShellState {
     state.config.palette.surface0 = Rgb(38, 40, 41);
     state.config.palette.surface1 = Rgb(51, 54, 56);
     state.config.palette.text = Rgb(228, 230, 231);
+    state.config.palette.blue = Rgb(120, 187, 255);
+    state.config.palette.overlay0 = Rgb(162, 167, 171);
     state.set_snapshot(Box::new(snap));
     state.set_pane_surface(data);
     state
@@ -354,4 +356,170 @@ async fn chat_padding_keeps_the_separator_between_adjacent_prompts() {
             );
         }
     }
+}
+
+// Agy 1.6.4 wraps a selected option at column zero, unlike a typed prompt.
+#[tokio::test]
+async fn agy_answers_group_each_wrapped_question_and_complete_choice() {
+    let lines = [
+        "\x1b[38;2;153;204;255;1m?\x1b[m Which palette for",
+        "the dashboard?",
+        "\x1b[38;2;228;230;231;1m> Green — A balanced\x1b[m",
+        "\x1b[38;2;228;230;231;1mpalette for charts\x1b[m",
+        "\x1b[38;2;228;230;231;1mand tables.\x1b[m",
+        "\x1b[38;2;153;204;255;1m?\x1b[m Which layout?",
+        "\x1b[38;2;228;230;231;1m> Compact — density\x1b[m",
+        "\x1b[38;2;228;230;231;1m高\x1b[m",
+        "  \x1b[38;2;228;230;231;1mOK\x1b[m",
+        "\x1b[38;2;81;223;255m> 1. Blue\x1b[m",
+        "\x1b[38;2;81;223;255moption description\x1b[m",
+    ];
+    for offset in [0, 3] {
+        let h = (lines.len() - offset) as u16;
+        let data = terminal(24, h, lines[offset..].join("\r\n").as_bytes());
+        let mut state = chat("agy", data.clone());
+        let out = state.compose(100, 30).unwrap();
+        for y in 0..h {
+            let actual = row(&out, state.hits.panes[0].inner_rect, y);
+            let original = row(&data.frame, Rect::new(0, 0, 24, h), y);
+            if offset + (y as usize) < 8 {
+                let question = matches!(offset + y as usize, 0 | 1 | 5);
+                assert_eq!(actual[0].fg, if question { 0x0278bbff } else { TEXT });
+                assert!(
+                    actual
+                        .iter()
+                        .all(|c| c.bg == GREY && c.modifier & Modifier::BOLD.bits() == 0),
+                    "offset {offset}, row {y}"
+                );
+                assert!(actual
+                    .iter()
+                    .zip(original)
+                    .all(|(a, b)| a.symbol == b.symbol && a.skip == b.skip));
+            } else {
+                assert_eq!(actual, original);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn claude_answer_summary_includes_wrapped_choices_but_not_tool_output() {
+    let data = terminal(
+        48,
+        11,
+        concat!(
+            "\r\n\x1b[38;2;162;167;171m●\x1b[m Answered Claude's questions:\r\n",
+            "\x1b[38;2;162;167;171m  ⎿  · Which color palette do you want to use\x1b[m\r\n",
+            "     \x1b[38;2;162;167;171mfor the dashboard? →\x1b[m\r\n",
+            "     \x1b[38;2;162;167;171mGreen\x1b[m\r\n",
+            "     \x1b[38;2;162;167;171m· Which layout? → Roomy\x1b[m\r\n\r\n",
+            "\x1b[38;2;162;167;171m●\x1b[m Read file\r\n",
+            "\x1b[38;2;162;167;171m  ⎿  · Tool output\x1b[m\r\n",
+            "  \x1b[38;2;120;187;255m❯\x1b[m 1. Green\r\n● OK",
+        )
+        .as_bytes(),
+    );
+    let mut state = chat("claude", data.clone());
+    let out = state.compose(100, 30).unwrap();
+    for y in 0..11 {
+        let cells = row(&out, state.hits.panes[0].inner_rect, y);
+        if y <= 6 {
+            assert!(cells.iter().all(|c| c.bg == GREY), "row {y}");
+            assert_eq!(cells[5].fg, if y == 1 { 0x0278bbff } else { TEXT });
+        } else {
+            assert_eq!(cells, row(&data.frame, Rect::new(0, 0, 48, 11), y));
+        }
+    }
+}
+
+#[tokio::test]
+async fn agy_picker_repaints_unchanged_question_rows_on_submit_and_cancel() {
+    use crate::protocol::{PaneSurfacePatch, PaneSurfacePatchRow};
+    let screen = |choice: &str| {
+        terminal(32,7,format!(
+        "\x1b[38;2;228;230;231;1m> Test\x1b[m\r\n\r\n\x1b[38;2;153;204;255;1m?\x1b[m Which palette for\r\nthe dashboard?\r\n{choice}\r\n⣟ Working..."
+    ).as_bytes())
+    };
+    let active = screen("\x1b[38;2;81;223;255m> 1. Green\r\nfor charts\x1b[m");
+    let done = screen("\x1b[38;2;228;230;231;1m> Green — Good\r\nfor charts\x1b[m");
+    let mut state = chat("agy", active.clone());
+    let mut before = state.compose(100, 30).unwrap().frame;
+    let rect = state.hits.panes[0].inner_rect;
+    assert_eq!(row(&before, rect, 2)[0].bg, 0);
+    for (i, target) in [&done, &active].into_iter().enumerate() {
+        let patch = PaneSurfacePatch {
+            boot_id: target.boot_id.clone(),
+            projection_revision: 1,
+            base_surface_revision: i as u64 + 1,
+            surface_revision: i as u64 + 2,
+            rows: (4..=5)
+                .map(|y| PaneSurfacePatchRow {
+                    x: 0,
+                    y,
+                    cells: row(&target.frame, Rect::new(0, 0, 32, 7), y).to_vec(),
+                })
+                .collect(),
+            panes: target.panes.clone(),
+            cursor: None,
+        };
+        let ClientPaneSurfacePatchOutcome::Applied(Some(patch)) =
+            state.apply_pane_surface_patch(patch)
+        else {
+            panic!("expected retained patch")
+        };
+        before = apply_composed_surface_patch(&before, patch).unwrap();
+        for y in 2..=5 {
+            assert!(
+                row(&before, rect, y)
+                    .iter()
+                    .all(|c| c.bg == if i == 0 { GREY } else { 0 }),
+                "step {i} row {y}"
+            );
+        }
+        assert_eq!(before.cells, state.compose(100, 30).unwrap().cells);
+    }
+}
+
+#[tokio::test]
+async fn codex_native_answer_block_stays_untouched() {
+    let data = terminal(
+        32,
+        7,
+        concat!(
+            "\x1b[48;2;54;55;55m\x1b[K\r\n\x1b[38;2;99;168;248m↪ Re: Which palette?\x1b[K\r\n",
+            "\x1b[K\r\n\x1b[38;2;228;230;231m  Green — Forest and mint\x1b[K\r\n",
+            "  for a calm dashboard.\x1b[K\r\n\x1b[K\x1b[m\r\n• Green"
+        )
+        .as_bytes(),
+    );
+    let mut state = chat("codex", data.clone());
+    let out = state.compose(100, 30).unwrap();
+    for y in 0..7 {
+        let actual = row(&out, state.hits.panes[0].inner_rect, y);
+        assert_eq!(actual, row(&data.frame, Rect::new(0, 0, 32, 7), y));
+        assert_eq!(actual[0].bg, if y < 6 { GREY } else { 0 });
+    }
+}
+
+#[tokio::test]
+async fn grouped_agy_answers_share_outer_margins_and_do_not_name_the_tab() {
+    let data = terminal(
+        24,
+        7,
+        concat!(
+            "\r\n\x1b[38;2;153;204;255;1m?\x1b[m Palette?\r\n",
+            "\x1b[38;2;228;230;231;1m> Green\x1b[m\r\n",
+            "\x1b[38;2;153;204;255;1m?\x1b[m Layout?\r\n",
+            "\x1b[38;2;228;230;231;1m> Compact\x1b[m\r\n\r\n  OK"
+        )
+        .as_bytes(),
+    );
+    let mut state = chat("agy", data);
+    assert_eq!(state.snapshot.as_ref().unwrap().tabs[0].label, "1");
+    let out = state.compose(100, 30).unwrap();
+    let rect = state.hits.panes[0].inner_rect;
+    for y in 0..6 {
+        assert!(row(&out, rect, y).iter().all(|c| c.bg == GREY), "row {y}");
+    }
+    assert_eq!(row(&out, rect, 6)[0].bg, 0);
 }
