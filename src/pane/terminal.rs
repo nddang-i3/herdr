@@ -220,9 +220,65 @@ pub(crate) struct GhosttyPaneCore {
     pub child_default_background_changed: bool,
     pub osc_debug_tracker: OscDebugTracker,
     pub agent_osc_state: AgentOscStateTracker,
+    agy_picker_resize: AgyPickerResize,
     decscusr_tracker: DecscusrTracker,
     cursor_settle_state: CursorPositionSettleState,
     windows_powershell_prompt_cwd_reporting: bool,
+}
+
+/// Agy redraws only the tail of the conversation on SIGWINCH while its
+/// question picker is open. Its footer reset clears both the display (ED 2)
+/// and saved lines (ED 3), which would leave nothing for the wheel to scroll.
+#[derive(Default)]
+struct AgyPickerResize {
+    started: Option<Instant>,
+    matched: [u8; 3],
+}
+
+impl AgyPickerResize {
+    fn arm(&mut self) {
+        self.started = Some(Instant::now());
+        self.matched.fill(0);
+    }
+
+    fn preserve_history<'a>(&mut self, title: &str, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        // Agy can reset the footer style before or after the carriage
+        // return. With synchronized output the frame end is always last.
+        const REDRAWS: [&[u8]; 3] = [
+            b"\x1b[m\r\x1b[2J\x1b[3J",
+            b"\x1b[?2026l\x1b[2J\x1b[3J",
+            b"\r\x1b[m\x1b[2J\x1b[3J",
+        ];
+        let Some(started) = self.started else {
+            return bytes.into();
+        };
+        if started.elapsed() > Duration::from_secs(1) {
+            self.started = None;
+            return bytes.into();
+        }
+        if !title.starts_with("⚑ ") || !title.contains(" needs you · Antigravity CLI") {
+            self.matched.fill(0);
+            return bytes.into();
+        }
+        for (index, &byte) in bytes.iter().enumerate() {
+            for (matched, redraw) in self.matched.iter_mut().zip(REDRAWS) {
+                if byte != redraw[usize::from(*matched)] {
+                    *matched = u8::from(byte == redraw[0]);
+                    continue;
+                }
+                *matched += 1;
+                if usize::from(*matched) == redraw.len() {
+                    self.started = None;
+                    // CAN cancels just the pending ED 3, even across PTY
+                    // reads. Keep all offsets for ordered replies intact.
+                    let mut output = bytes.to_vec();
+                    output[index] = 0x18;
+                    return output.into();
+                }
+            }
+        }
+        bytes.into()
+    }
 }
 
 pub(crate) type ProgramStatusReport = (Instant, Option<ProgramStatus>);
@@ -1278,6 +1334,7 @@ impl GhosttyPaneTerminal {
                 child_default_background_changed: false,
                 osc_debug_tracker: OscDebugTracker::default(),
                 agent_osc_state: AgentOscStateTracker::default(),
+                agy_picker_resize: AgyPickerResize::default(),
                 decscusr_tracker: DecscusrTracker::default(),
                 cursor_settle_state: CursorPositionSettleState::default(),
                 windows_powershell_prompt_cwd_reporting: false,
@@ -1506,9 +1563,16 @@ impl GhosttyPaneTerminal {
             .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
             .unwrap_or(false);
         let write_started = crate::render_prof::timer();
+        let GhosttyPaneCore {
+            agy_picker_resize,
+            agent_osc_state,
+            ..
+        } = &mut *core;
+        let terminal_bytes =
+            agy_picker_resize.preserve_history(agent_osc_state.latest_title(), bytes);
         self.write_pty_bytes_with_ordered_responses(
             &mut core,
-            bytes,
+            &terminal_bytes,
             ordered_events,
             in_progress_default_color_event,
             &mut terminal_responses,
@@ -1819,6 +1883,7 @@ impl GhosttyPaneTerminal {
                 core.terminal.track_row(0);
             }
 
+            core.agy_picker_resize.arm();
             let _ = core
                 .terminal
                 .resize(cols, rows, cell_width_px, cell_height_px);
@@ -4356,6 +4421,56 @@ mod tests {
         } = &mut *core;
         render_state.update(terminal).unwrap();
         render_state.colors().unwrap().palette[usize::from(index)]
+    }
+
+    const AGY_WAITING: &str = "⚑ 1 needs you · Antigravity CLI · Choose a color";
+    const AGY_REDRAW: &[u8] = b"\r\x1b[m\x1b[2J\x1b[3J\x1b[H";
+
+    #[test]
+    fn agy_picker_resize_keeps_scrollback_and_replaces_visible_options() {
+        let (tx, _rx) = mpsc::channel(4);
+        let terminal = crate::ghostty::Terminal::new(50, 6, 10000).unwrap();
+        let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
+        let feed = |bytes: &[u8]| pane.process_pty_bytes(PaneId::from_raw(1), 0, bytes, &tx);
+        feed(b"earlier chat\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\nold options");
+        pane.resize(5, 48, 8, 16);
+        feed(format!("\x1b]2;{AGY_WAITING}\x07").as_bytes());
+        for byte in b"\r\x1b[m\x1b[?2026l\x1b[2J\x1b[3J\x1b[H" {
+            feed(std::slice::from_ref(byte));
+        }
+        feed(b"? Color?\r\n> Blue\r\n  Green");
+        assert!(!pane.visible_text().contains("old options"));
+        pane.scroll_up(20);
+        assert!(pane.visible_text().contains("earlier chat"));
+        pane.scroll_reset();
+        assert!(pane.visible_text().contains("> Blue"));
+        // A later explicit clear must still work.
+        feed(b"\x1b[3J");
+        assert!(!pane.recent_text(20).contains("earlier chat"));
+    }
+
+    #[test]
+    fn agy_history_exception_only_applies_once_to_a_recent_picker_resize() {
+        let mut resize = AgyPickerResize::default();
+        assert_eq!(resize.preserve_history(AGY_WAITING, AGY_REDRAW), AGY_REDRAW);
+        resize.arm();
+        for title in ["", "Claude Code", "Antigravity CLI · Choose a color"] {
+            assert_eq!(resize.preserve_history(title, AGY_REDRAW), AGY_REDRAW);
+        }
+        let clear = &b"\x1b[2J\x1b[3J"[..];
+        assert_eq!(resize.preserve_history(AGY_WAITING, clear), clear);
+        assert_ne!(resize.preserve_history(AGY_WAITING, AGY_REDRAW), AGY_REDRAW);
+        assert_eq!(resize.preserve_history(AGY_WAITING, AGY_REDRAW), AGY_REDRAW);
+        // Growing the pane can change the order of the footer reset.
+        for redraw in [
+            b"\x1b[m\r\x1b[?2026l\x1b[2J\x1b[3J".as_slice(),
+            b"\x1b[m\r\x1b[2J\x1b[3J",
+        ] {
+            resize.arm();
+            assert_ne!(resize.preserve_history(AGY_WAITING, redraw), redraw);
+        }
+        resize.started = Some(Instant::now() - Duration::from_secs(2));
+        assert_eq!(resize.preserve_history(AGY_WAITING, AGY_REDRAW), AGY_REDRAW);
     }
 
     fn expected_osc_rgb_response(command: &str, color: crate::ghostty::RgbColor) -> Bytes {
