@@ -96,7 +96,11 @@ impl BlitEncoder {
         let prof_stats =
             crate::render_prof::enabled().then(|| compute_prof_blit_stats(frame, prev, full));
         let prof_started = crate::render_prof::timer();
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(if full {
+            frame.cells.len().saturating_mul(2).max(256)
+        } else {
+            1024
+        });
         let mut next_last_visible_cursor = self.last_visible_cursor;
         let mut next_last_cursor_shape = self.last_cursor_shape;
         blit_frame_to_with_cursor_memory_and_clear_policy(
@@ -164,7 +168,8 @@ impl BlitEncoder {
                 suppress_visible_cursor,
             });
         }
-        let mut bytes = Vec::new();
+        let cell_count: usize = rows.iter().map(|r| r.cells.len()).sum();
+        let mut bytes = Vec::with_capacity(cell_count.saturating_mul(2).max(256));
         let mut next_last_visible_cursor = self.last_visible_cursor;
         let mut next_last_cursor_shape = self.last_cursor_shape;
         blit_patch_to(
@@ -747,7 +752,15 @@ fn repeat_ime_anchor_after_sync() -> bool {
 }
 
 /// Writes all cells in the frame (full redraw).
+#[inline]
 fn cell_width(cell: &CellData) -> usize {
+    let bytes = cell.symbol.as_bytes();
+    if bytes.len() == 1 && (0x20..=0x7E).contains(&bytes[0]) {
+        return 1;
+    }
+    if bytes.is_empty() {
+        return 0;
+    }
     if is_halfwidth_katakana_voiced_grapheme(&cell.symbol) {
         return 2;
     }
@@ -1074,7 +1087,7 @@ mod tests {
 
     fn make_cell(symbol: &str, fg: u32, bg: u32, modifier: u16) -> CellData {
         CellData {
-            symbol: symbol.to_owned(),
+            symbol: symbol.into(),
             fg,
             bg,
             modifier,

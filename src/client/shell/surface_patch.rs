@@ -168,6 +168,7 @@ impl ClientShellState {
             }
         }
 
+        let mut patch = patch;
         let fast_path_blocker = fast_path_blocker(self, &patch);
         if let Some(reason) = fast_path_blocker {
             crate::render_prof::event(reason);
@@ -176,27 +177,7 @@ impl ClientShellState {
             let (cols, rows) = self.last_composed_size.unwrap_or_default();
             self.layout(cols, rows).pane_surface
         });
-        let composed_patch = fast_path_area.map(|area| ClientComposedSurfacePatch {
-            rows: patch
-                .rows
-                .iter()
-                .map(|row| crate::protocol::PaneSurfacePatchRow {
-                    x: area.x.saturating_add(row.x),
-                    y: area.y.saturating_add(row.y),
-                    cells: row.cells.clone(),
-                })
-                .collect(),
-            cursor: patch
-                .cursor
-                .clone()
-                .map(|cursor| crate::protocol::CursorState {
-                    x: area.x.saturating_add(cursor.x),
-                    y: area.y.saturating_add(cursor.y),
-                    visible: cursor.visible,
-                    shape: cursor.shape,
-                }),
-        });
-        if let Some(area) = fast_path_area {
+        let composed_patch = if let Some(area) = fast_path_area {
             let applied = self
                 .pane_surface
                 .as_mut()
@@ -245,13 +226,30 @@ impl ClientShellState {
             }
             self.invalidate_link_hover();
             self.reconcile_input_source();
+
+            // Shift rows and cursor in place so we move `patch.rows` directly without
+            // cloning every patched cell a second time.
+            for row in &mut patch.rows {
+                row.x = area.x.saturating_add(row.x);
+                row.y = area.y.saturating_add(row.y);
+            }
+            let cursor = patch.cursor.map(|mut cursor| {
+                cursor.x = area.x.saturating_add(cursor.x);
+                cursor.y = area.y.saturating_add(cursor.y);
+                cursor
+            });
+            Some(ClientComposedSurfacePatch {
+                rows: patch.rows,
+                cursor,
+            })
         } else {
             let mut next = current.clone();
             if !apply_patch_to_surface(&mut next, &patch) {
                 return ClientPaneSurfacePatchOutcome::Rejected;
             }
             self.set_pane_surface(next);
-        }
+            None
+        };
         ClientPaneSurfacePatchOutcome::Applied(composed_patch)
     }
 }
