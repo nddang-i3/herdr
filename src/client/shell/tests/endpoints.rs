@@ -540,7 +540,8 @@ fn sidebar_toggle_remains_clickable_with_overflowing_agents() {
                 state.set_endpoint_catalog(&[]);
             }
             state.agent_scroll = if scroll_to_bottom { usize::MAX } else { 0 };
-            let frame = state.compose(100, 28).expect("overflowing agent panel");
+            // Unnamed single-tab agents fit on one line under a divider.
+            let frame = state.compose(100, 20).expect("overflowing agent panel");
             assert!(!state.hits.agent_scrollbar.is_empty());
             let scroll = state.agent_scroll;
 
@@ -3019,4 +3020,154 @@ fn navigator_foreign_workspace_heading_keeps_the_workspace_target() {
             target: Some(ClientEndpointFocusTarget::Workspace(workspace_id)),
         }] if activated == &endpoint_id && workspace_id == "ws_1"
     ));
+}
+
+#[test]
+fn grouped_agents_show_counted_dividers_outside_click_targets() {
+    let mut projection = snapshot();
+    projection.workspaces[0].label = "BET".into();
+    projection.workspaces.push(ClientShellWorkspace {
+        workspace_id: "ws_2".into(),
+        label: "Herdr".into(),
+        number: 2,
+        focused: false,
+        ..projection.workspaces[0].clone()
+    });
+    projection.tabs[0].label = "Shader".into();
+    projection.tabs[0].custom_label = true;
+    projection.agents = vec![
+        agent("alpha", AgentStatus::Working, 1),
+        ClientShellAgent {
+            pane_id: "pane_2".into(),
+            focused: false,
+            ..agent("beta", AgentStatus::Idle, 2)
+        },
+        ClientShellAgent {
+            pane_id: "pane_3".into(),
+            workspace_id: "ws_2".into(),
+            tab_id: "tab_2".into(),
+            focused: false,
+            ..agent("gamma", AgentStatus::Idle, 3)
+        },
+    ];
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(projection));
+    state.set_pane_surface(surface());
+    let frame = state.compose(106, 42).unwrap();
+    let body = state.hits.agent_body;
+    let lines = frame_rows(&frame);
+    let line = |y: u16| {
+        lines[y as usize]
+            .chars()
+            .skip(body.x as usize)
+            .take(body.width as usize)
+            .collect::<String>()
+    };
+    let [(first, _), (second, _), (third, id)] = &state.hits.agents[..] else {
+        panic!("expected three agents");
+    };
+    assert!(line(body.y).contains("── BET ─"), "{:?}", line(body.y));
+    assert!(line(body.y).ends_with(" 2 ──"));
+    assert_eq!(first.y, body.y + 1);
+    assert!(line(first.y).contains("Shader"));
+    assert!(!line(first.y).contains("BET"));
+    assert_eq!(second.y, first.bottom());
+    assert!(line(third.y - 1).contains("── Herdr ─"));
+    assert!(line(third.y - 1).ends_with(" 1 ──"));
+    assert!(second.bottom() < third.y);
+    assert_eq!(id, "pane_3");
+    assert!(line(third.y).contains("gamma"));
+}
+
+#[test]
+fn grouped_agents_keep_workspace_counts_across_scroll_and_machines() {
+    let (mut state, _) = state_with_scrollable_agents();
+    let frame = state.compose(100, 32).unwrap();
+    let body = state.hits.agent_body;
+    let lines = frame_rows(&frame);
+    let headings: Vec<_> = lines[body.y as usize..body.bottom() as usize]
+        .iter()
+        .filter(|line| line.starts_with("── "))
+        .collect();
+    assert_eq!(headings.len(), 2, "{headings:?}");
+    assert!(headings[0].contains("client-shell"));
+    assert!(headings[1].contains("remote-works"));
+    assert!(headings.iter().all(|line| line.contains(" 8 ──")));
+    assert_eq!(state.hits.endpoint_agents[0].2, "pane_7");
+}
+
+#[test]
+fn grouped_agents_fit_narrow_and_short_panels_without_clipping_the_next_column() {
+    let mut projection = snapshot();
+    projection.workspaces[0].label = "非常に長いワークスペース名".into();
+    projection.agents = vec![agent("alpha", AgentStatus::Working, 1)];
+    let config = ClientShellConfig::from_config(&Config::default());
+    for width in 1..=24 {
+        for height in 4..=8 {
+            let mut buffer = Buffer::empty(Rect::new(0, 0, width + 1, height));
+            let mut hits = ShellHitMap::default();
+            let mut scroll = usize::MAX;
+            super::super::agent_sidebar::render_agent_panel(
+                &mut buffer,
+                Rect::new(0, 0, width, height),
+                &projection,
+                &config,
+                &mut scroll,
+                &mut hits,
+            );
+            assert_eq!(scroll, 0);
+            assert_eq!(hits.agents.len(), 1);
+            assert_eq!(hits.agents[0].0.y, if height >= 6 { 4 } else { 3 });
+            assert!((0..height).all(|y| buffer[(width, y)].symbol() == " "));
+            if width >= 12 && height >= 6 {
+                assert_eq!(buffer[(width - 4, 3)].symbol(), "1");
+                assert_eq!(buffer[(width - 1, 3)].symbol(), "─");
+            }
+        }
+    }
+}
+
+#[test]
+fn harness_logos_replace_only_harness_labels_on_the_default_agent_rows() {
+    let mut projection = snapshot();
+    projection.tabs[0].label = "Shaders".into();
+    projection.tabs[0].custom_label = true;
+    projection.agents = ["agy", "claude", "codex", "pi", "codex"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, kind)| ClientShellAgent {
+            pane_id: format!("pane_{}", index + 1),
+            agent: Some(kind.into()),
+            name: (index == 4).then(|| "Reviewer".into()),
+            focused: index == 0,
+            ..agent(kind, AgentStatus::Working, 1)
+        })
+        .collect();
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(projection));
+    state.set_pane_surface(surface());
+    state.config.harness_logos = false;
+    let plain = state.compose(106, 48).unwrap();
+    cell_symbol_position(&plain, state.hits.agents[2].0, "codex");
+    state.config.harness_logos = true;
+    let frame = state.compose(106, 48).unwrap();
+    let rendered = frame_rows(&frame);
+    for (index, symbol) in ["\u{f5001} ", "\u{f5002} ", "\u{f5003} "]
+        .iter()
+        .enumerate()
+    {
+        let rect = state.hits.agents[index].0;
+        assert_eq!(rect.height, 1);
+        assert!(rendered[rect.y as usize].contains(&format!("● {symbol} Shaders")));
+    }
+    let buffer = frame.to_ratatui_buffer().unwrap();
+    let codex = cell_symbol_position(&frame, state.hits.agents[2].0, "\u{f5003}");
+    let claude = cell_symbol_position(&frame, state.hits.agents[1].0, "\u{f5002}");
+    assert_eq!(buffer[codex].fg, ratatui::style::Color::Rgb(255, 255, 255));
+    assert_eq!(buffer[claude].fg, ratatui::style::Color::Rgb(245, 154, 118));
+    cell_symbol_position(&frame, state.hits.agents[3].0, "pi");
+    cell_symbol_position(&frame, state.hits.agents[4].0, "Reviewer");
+    state.config.agents.rows = vec![vec![crate::config::AgentSidebarToken::Agent]];
+    let custom = state.compose(106, 48).unwrap();
+    cell_symbol_position(&custom, state.hits.agents[2].0, "codex");
 }

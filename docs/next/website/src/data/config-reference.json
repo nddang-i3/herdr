@@ -947,6 +947,12 @@
           "description": "Lines to scroll per mouse wheel notch."
         },
         {
+          "key": "ui.smooth_scroll",
+          "type": "boolean",
+          "default": "true",
+          "description": "Animate multi-line mouse wheel scrolling in pane scrollback."
+        },
+        {
           "key": "ui.confirm_close",
           "type": "boolean",
           "default": "true",
