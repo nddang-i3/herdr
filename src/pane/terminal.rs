@@ -2785,6 +2785,12 @@ fn ghostty_collect_dirty_patch(
     let mut grapheme_bytes = Vec::new();
     let mut symbol_scratch = String::new();
     let mut patch_rows = Vec::new();
+    let default_style = ghostty_default_style(default_fg, default_bg);
+    let default_packed_style = (
+        crate::protocol::color_to_u32(default_style.fg.unwrap_or(Color::Reset)),
+        crate::protocol::color_to_u32(default_style.bg.unwrap_or(Color::Reset)),
+        crate::protocol::modifier_to_u16(default_style.add_modifier),
+    );
     let blank = blank_cell_data(default_fg, default_bg);
     while let Some(y) = rows.next_dirty() {
         if y >= area_height {
@@ -2799,43 +2805,116 @@ fn ghostty_collect_dirty_patch(
             fallback!("populate_cells_error");
         };
         let mut patch_cells = Vec::with_capacity(usize::from(area_width));
+        // Style IDs are page-local, and every cell on a row shares one page.
+        // Cache the resolved (fg, bg, modifier) for consecutive same-style runs
+        // (no content-bg override) to skip redundant FFI style fetches.
+        let mut cached_style_id: u16 = 0;
+        let mut cached_packed_style = default_packed_style;
+        let mut cached_cell_style = crate::ghostty::CellStyle::default();
         let mut x = 0u16;
         while x < area_width && cells.next() {
-            match cells.is_default_blank() {
-                Ok(true) => {
-                    patch_cells.push(blank.clone());
-                    x += 1;
-                    continue;
-                }
-                Ok(false) => {}
-                Err(_) => fallback!("raw_cell_error"),
-            }
-            let Ok(basic) = cells.basic_data() else {
-                fallback!("basic_data_error");
+            let Ok(raw) = cells.raw_cell_packed() else {
+                fallback!("raw_cell_error");
             };
-            if basic.has_hyperlink {
+            if raw.is_default_blank() {
+                patch_cells.push(blank.clone());
+                x += 1;
+                continue;
+            }
+            if raw.has_hyperlink() {
                 fallback!("hyperlink_present");
             }
-            let style = ghostty_cell_style(
-                &cells,
-                &basic,
-                default_fg,
-                default_bg,
-                resolved_fg,
-                resolved_bg,
-                palette_overrides.as_ref(),
-            );
-            let symbol = match ghostty_buffer_symbol_into(
-                &cells,
-                basic.wide,
-                hide_kitty_placeholders,
-                &mut grapheme_bytes,
-                &mut symbol_scratch,
-            ) {
-                Ok(symbol) => symbol.to_owned(),
-                Err(_) => ghostty_blank_symbol_for_width(basic.wide).to_owned(),
+            let wide = raw.wide();
+            let style_id = raw.style_id();
+            let content_bg = raw.content_bg_color();
+            let (fg, bg, modifier) = if style_id == 0 && content_bg.is_none() {
+                default_packed_style
+            } else if content_bg.is_none() && style_id == cached_style_id {
+                cached_packed_style
+            } else {
+                if style_id != cached_style_id {
+                    cached_cell_style = if style_id == 0 {
+                        crate::ghostty::CellStyle::default()
+                    } else {
+                        let Ok(s) = cells.style() else {
+                            fallback!("basic_data_error");
+                        };
+                        s
+                    };
+                    cached_style_id = style_id;
+                    let resolved = ghostty_cell_style_from_parts(
+                        &cached_cell_style,
+                        None,
+                        default_fg,
+                        default_bg,
+                        resolved_fg,
+                        resolved_bg,
+                        palette_overrides.as_ref(),
+                    );
+                    cached_packed_style = (
+                        crate::protocol::color_to_u32(resolved.fg.unwrap_or(Color::Reset)),
+                        crate::protocol::color_to_u32(resolved.bg.unwrap_or(Color::Reset)),
+                        crate::protocol::modifier_to_u16(resolved.add_modifier),
+                    );
+                }
+                if content_bg.is_none() {
+                    cached_packed_style
+                } else {
+                    let resolved = ghostty_cell_style_from_parts(
+                        &cached_cell_style,
+                        content_bg,
+                        default_fg,
+                        default_bg,
+                        resolved_fg,
+                        resolved_bg,
+                        palette_overrides.as_ref(),
+                    );
+                    (
+                        crate::protocol::color_to_u32(resolved.fg.unwrap_or(Color::Reset)),
+                        crate::protocol::color_to_u32(resolved.bg.unwrap_or(Color::Reset)),
+                        crate::protocol::modifier_to_u16(resolved.add_modifier),
+                    )
+                }
             };
-            patch_cells.push(cell_data_from_style(symbol, style));
+
+            let symbol = match (wide, raw.content()) {
+                (
+                    crate::ghostty::CellWide::Narrow,
+                    crate::ghostty::RawCellContent::Codepoint(cp),
+                ) if (0x20..=0x7E).contains(&cp) => {
+                    crate::protocol::CellSymbol::from_ascii(cp as u8)
+                }
+                (
+                    crate::ghostty::CellWide::Narrow,
+                    crate::ghostty::RawCellContent::Codepoint(0)
+                    | crate::ghostty::RawCellContent::BgPalette(_)
+                    | crate::ghostty::RawCellContent::BgRgb(_),
+                )
+                | (crate::ghostty::CellWide::SpacerHead, _) => {
+                    crate::protocol::CellSymbol::from_ascii(b' ')
+                }
+                (crate::ghostty::CellWide::SpacerTail, _) => crate::protocol::CellSymbol::empty(),
+                _ => match ghostty_buffer_symbol_into(
+                    &cells,
+                    wide,
+                    hide_kitty_placeholders,
+                    &mut grapheme_bytes,
+                    &mut symbol_scratch,
+                ) {
+                    Ok(symbol) => crate::protocol::CellSymbol::from_str_inline(symbol),
+                    Err(_) => crate::protocol::CellSymbol::from_str_inline(
+                        ghostty_blank_symbol_for_width(wide),
+                    ),
+                },
+            };
+            patch_cells.push(CellData {
+                symbol,
+                fg,
+                bg,
+                modifier,
+                skip: false,
+                hyperlink: None,
+            });
             x += 1;
         }
         patch_cells.resize(usize::from(area_width), blank.clone());
@@ -3349,12 +3428,12 @@ fn ghostty_reset_cell(
 
 fn blank_cell_data(default_fg: Option<Color>, default_bg: Option<Color>) -> CellData {
     cell_data_from_style(
-        " ".to_string(),
+        crate::protocol::CellSymbol::from_ascii(b' '),
         ghostty_default_style(default_fg, default_bg),
     )
 }
 
-fn cell_data_from_style(symbol: String, style: Style) -> CellData {
+fn cell_data_from_style(symbol: crate::protocol::CellSymbol, style: Style) -> CellData {
     CellData {
         symbol,
         fg: crate::protocol::color_to_u32(style.fg.unwrap_or(Color::Reset)),
@@ -3363,6 +3442,66 @@ fn cell_data_from_style(symbol: String, style: Style) -> CellData {
         skip: false,
         hyperlink: None,
     }
+}
+
+fn ghostty_cell_style_from_parts(
+    cell_style: &crate::ghostty::CellStyle,
+    content_bg: Option<crate::ghostty::CellColor>,
+    default_fg: Option<Color>,
+    default_bg: Option<Color>,
+    resolved_fg: Option<Color>,
+    resolved_bg: Option<Color>,
+    palette_overrides: Option<&PaletteOverrides>,
+) -> Style {
+    let mut fg = cell_style
+        .fg_color
+        .map(|color| ghostty_cell_color(color, palette_overrides))
+        .or(default_fg);
+    let mut bg = content_bg
+        .or(cell_style.bg_color)
+        .map(|color| ghostty_cell_color(color, palette_overrides))
+        .or(default_bg);
+    if cell_style.invisible {
+        fg = bg.or(default_bg);
+    }
+    if cell_style.inverse {
+        if bg.is_none() {
+            bg = resolved_bg;
+        }
+        if fg.is_none() {
+            fg = resolved_fg;
+        }
+        std::mem::swap(&mut fg, &mut bg);
+    }
+
+    let mut style = ghostty_default_style(fg, bg);
+    if let Some(underline_color) = cell_style
+        .underline_color
+        .map(|color| ghostty_cell_color(color, palette_overrides))
+    {
+        style = style.underline_color(underline_color);
+    }
+    let mut modifiers = Modifier::empty();
+    if cell_style.bold {
+        modifiers |= Modifier::BOLD;
+    }
+    if cell_style.italic {
+        modifiers |= Modifier::ITALIC;
+    }
+    if cell_style.faint {
+        modifiers |= Modifier::DIM;
+    }
+    if cell_style.blink {
+        modifiers |= Modifier::SLOW_BLINK;
+    }
+    if cell_style.underlined {
+        modifiers |= Modifier::UNDERLINED;
+    }
+    if cell_style.strikethrough {
+        modifiers |= Modifier::CROSSED_OUT;
+    }
+    modifiers = crate::protocol::modifier_with_underline_style(modifiers, cell_style.underline);
+    style.add_modifier(modifiers)
 }
 
 fn ghostty_default_style(default_fg: Option<Color>, default_bg: Option<Color>) -> Style {

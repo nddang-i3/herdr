@@ -1,6 +1,7 @@
 use super::*;
 
 pub(crate) struct ClientComposedSurfacePatch {
+    pub(crate) scrolls: Vec<crate::protocol::surface_scroll::SurfaceScroll>,
     pub(crate) rows: Vec<crate::protocol::PaneSurfacePatchRow>,
     pub(crate) cursor: Option<crate::protocol::CursorState>,
 }
@@ -32,8 +33,16 @@ fn apply_row(row: &crate::protocol::PaneSurfacePatchRow, frame: &mut FrameData) 
 
 fn apply_patch_to_surface(
     surface: &mut crate::protocol::PaneSurfaceFrame,
+    scrolls: &[crate::protocol::surface_scroll::SurfaceScroll],
     patch: &crate::protocol::PaneSurfacePatch,
 ) -> bool {
+    for scroll in scrolls {
+        crate::protocol::surface_scroll::apply_scroll(
+            &mut surface.frame.cells,
+            surface.frame.width,
+            scroll,
+        );
+    }
     for row in &patch.rows {
         if !apply_row(row, &mut surface.frame) {
             return false;
@@ -106,9 +115,18 @@ fn pane_geometry_matches(
 }
 
 impl ClientShellState {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn apply_pane_surface_patch(
         &mut self,
         patch: crate::protocol::PaneSurfacePatch,
+    ) -> ClientPaneSurfacePatchOutcome {
+        self.apply_pane_surface_scroll_patch(Vec::new(), patch)
+    }
+
+    pub(crate) fn apply_pane_surface_scroll_patch(
+        &mut self,
+        mut scrolls: Vec<crate::protocol::surface_scroll::SurfaceScroll>,
+        mut patch: crate::protocol::PaneSurfacePatch,
     ) -> ClientPaneSurfacePatchOutcome {
         let Some(current) = self.pane_surface.as_ref() else {
             return ClientPaneSurfacePatchOutcome::Rejected;
@@ -121,6 +139,20 @@ impl ClientShellState {
             || current.popup.is_some()
             || !current.graphics.placements.is_empty()
             || !current.graphics.retained_assets.is_empty()
+        {
+            return ClientPaneSurfacePatchOutcome::Rejected;
+        }
+        if !scrolls.is_empty()
+            && (!scrolls.iter().all(|scroll| {
+                crate::protocol::surface_scroll::scroll_fits(
+                    scroll,
+                    current.frame.width,
+                    current.frame.height,
+                ) && patch
+                    .panes
+                    .iter()
+                    .any(|pane| pane.inner_rect == scroll.rect)
+            }) || !crate::protocol::surface_scroll::scrolls_disjoint(&scrolls))
         {
             return ClientPaneSurfacePatchOutcome::Rejected;
         }
@@ -176,31 +208,11 @@ impl ClientShellState {
             let (cols, rows) = self.last_composed_size.unwrap_or_default();
             self.layout(cols, rows).pane_surface
         });
-        let composed_patch = fast_path_area.map(|area| ClientComposedSurfacePatch {
-            rows: patch
-                .rows
-                .iter()
-                .map(|row| crate::protocol::PaneSurfacePatchRow {
-                    x: area.x.saturating_add(row.x),
-                    y: area.y.saturating_add(row.y),
-                    cells: row.cells.clone(),
-                })
-                .collect(),
-            cursor: patch
-                .cursor
-                .clone()
-                .map(|cursor| crate::protocol::CursorState {
-                    x: area.x.saturating_add(cursor.x),
-                    y: area.y.saturating_add(cursor.y),
-                    visible: cursor.visible,
-                    shape: cursor.shape,
-                }),
-        });
-        if let Some(area) = fast_path_area {
+        let composed_patch = if let Some(area) = fast_path_area {
             let applied = self
                 .pane_surface
                 .as_mut()
-                .is_some_and(|surface| apply_patch_to_surface(surface, &patch));
+                .is_some_and(|surface| apply_patch_to_surface(surface, &scrolls, &patch));
             if !applied {
                 return ClientPaneSurfacePatchOutcome::Rejected;
             }
@@ -245,13 +257,34 @@ impl ClientShellState {
             }
             self.invalidate_link_hover();
             self.reconcile_input_source();
+
+            // Shift scrolls, rows, and cursor in place so we move directly without cloning cells.
+            for scroll in &mut scrolls {
+                scroll.rect.x = area.x.saturating_add(scroll.rect.x);
+                scroll.rect.y = area.y.saturating_add(scroll.rect.y);
+            }
+            for row in &mut patch.rows {
+                row.x = area.x.saturating_add(row.x);
+                row.y = area.y.saturating_add(row.y);
+            }
+            let cursor = patch.cursor.map(|mut cursor| {
+                cursor.x = area.x.saturating_add(cursor.x);
+                cursor.y = area.y.saturating_add(cursor.y);
+                cursor
+            });
+            Some(ClientComposedSurfacePatch {
+                scrolls,
+                rows: patch.rows,
+                cursor,
+            })
         } else {
             let mut next = current.clone();
-            if !apply_patch_to_surface(&mut next, &patch) {
+            if !apply_patch_to_surface(&mut next, &scrolls, &patch) {
                 return ClientPaneSurfacePatchOutcome::Rejected;
             }
             self.set_pane_surface(next);
-        }
+            None
+        };
         ClientPaneSurfacePatchOutcome::Applied(composed_patch)
     }
 }
@@ -262,6 +295,9 @@ pub(crate) fn apply_composed_surface_patch(
     patch: ClientComposedSurfacePatch,
 ) -> Option<FrameData> {
     let mut next = frame.clone();
+    for scroll in &patch.scrolls {
+        crate::protocol::surface_scroll::apply_scroll(&mut next.cells, next.width, scroll);
+    }
     for row in &patch.rows {
         if !apply_row(row, &mut next) {
             return None;

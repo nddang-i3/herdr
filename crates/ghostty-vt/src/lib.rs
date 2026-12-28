@@ -3465,6 +3465,77 @@ impl Default for CellBasicData {
     }
 }
 
+/// Decoded content payload of a packed libghostty [`RawCell`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawCellContent {
+    Codepoint(u32),
+    Grapheme(u32),
+    BgPalette(u8),
+    BgRgb(RgbColor),
+}
+
+/// Zero-copy view of libghostty's packed 64-bit `page.Cell` bitfield.
+///
+/// Mirrors `vendor/libghostty-vt/src/terminal/page.zig` (`pub const Cell = packed struct(u64)`)
+/// and is verified against `ghostty_cell_get` in unit tests so hot-path renderers can
+/// decode codepoint, style ID, width, hyperlink, and content-only backgrounds in one FFI read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawCell(u64);
+
+impl RawCell {
+    const PRESENTATION_BITS: u64 = ((1 << 44) - 1) | (1 << 45);
+
+    #[inline]
+    pub const fn is_default_blank(self) -> bool {
+        self.0 & Self::PRESENTATION_BITS == 0
+    }
+
+    #[inline]
+    pub const fn style_id(self) -> u16 {
+        ((self.0 >> 26) & 0xFFFF) as u16
+    }
+
+    #[inline]
+    pub const fn wide(self) -> CellWide {
+        match (self.0 >> 42) & 0x3 {
+            0 => CellWide::Narrow,
+            1 => CellWide::Wide,
+            2 => CellWide::SpacerTail,
+            3 => CellWide::SpacerHead,
+            _ => CellWide::Narrow,
+        }
+    }
+
+    #[inline]
+    pub const fn has_hyperlink(self) -> bool {
+        (self.0 & (1 << 45)) != 0
+    }
+
+    #[inline]
+    pub const fn content(self) -> RawCellContent {
+        let payload = (self.0 >> 2) & 0xFF_FFFF;
+        match self.0 & 0x3 {
+            0 => RawCellContent::Codepoint((payload & 0x1F_FFFF) as u32),
+            1 => RawCellContent::Grapheme((payload & 0x1F_FFFF) as u32),
+            2 => RawCellContent::BgPalette((payload & 0xFF) as u8),
+            _ => RawCellContent::BgRgb(RgbColor {
+                r: (payload & 0xFF) as u8,
+                g: ((payload >> 8) & 0xFF) as u8,
+                b: ((payload >> 16) & 0xFF) as u8,
+            }),
+        }
+    }
+
+    #[inline]
+    pub const fn content_bg_color(self) -> Option<CellColor> {
+        match self.content() {
+            RawCellContent::BgPalette(idx) => Some(CellColor::Palette(idx)),
+            RawCellContent::BgRgb(rgb) => Some(CellColor::Rgb(rgb)),
+            RawCellContent::Codepoint(_) | RawCellContent::Grapheme(_) => None,
+        }
+    }
+}
+
 impl<'a> RowCellIter<'a> {
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> bool {
@@ -3476,15 +3547,16 @@ impl<'a> RowCellIter<'a> {
         unsafe { ffi::ghostty_render_state_row_cells_select(self.cells.raw, x).into_result() }
     }
 
+    #[inline]
+    pub fn raw_cell_packed(&self) -> Result<RawCell, Error> {
+        Ok(RawCell(self.raw_cell()?))
+    }
+
     /// Whether the current cell was never written: no text, default style,
     /// narrow, and no hyperlink. One read replaces the style and text lookups
     /// for the blank cells that fill most wide panes.
     pub fn is_default_blank(&self) -> Result<bool, Error> {
-        // Packed cell bits 0..44 hold content, style id, and width; bit 45 is
-        // the hyperlink flag. Protection (44) and OSC 133 semantic marks
-        // (46..48) do not change how a cell renders.
-        const PRESENTATION_BITS: u64 = ((1 << 44) - 1) | (1 << 45);
-        Ok(self.raw_cell()? & PRESENTATION_BITS == 0)
+        Ok(self.raw_cell_packed()?.is_default_blank())
     }
 
     fn raw_cell(&self) -> Result<ffi::GhosttyCell, Error> {
@@ -5075,5 +5147,35 @@ mod tests {
         assert!(basic.has_styling);
         assert_eq!(basic.style.fg_color, Some(CellColor::Palette(1)));
         assert!(!basic.has_hyperlink);
+    }
+
+    #[test]
+    fn raw_cell_packed_matches_ffi_getters() {
+        let mut terminal = Terminal::new(16, 4, 100).unwrap();
+        // Row 0: styled ASCII, wide CJK, RGB bg-only space, hyperlink
+        terminal.write(
+            "A\x1b[31mB\x1b[0m\u{6a21}\x1b[48;2;10;20;30m \x1b[0m\x1b]8;;https://example.test\x1b\\L\x1b]8;;\x1b\\"
+                .as_bytes(),
+        );
+
+        let mut render_state = RenderState::new().unwrap();
+        render_state.update(&terminal).unwrap();
+
+        let mut row_iterator = RowIterator::new().unwrap();
+        let mut rows = render_state
+            .populate_row_iterator(&mut row_iterator)
+            .unwrap();
+        assert!(rows.next());
+
+        let mut row_cells = RowCells::new().unwrap();
+        let mut cells = rows.populate_cells(&mut row_cells).unwrap();
+        while cells.next() {
+            let raw = cells.raw_cell_packed().unwrap();
+            let basic = cells.basic_data().unwrap();
+            assert_eq!(raw.wide(), basic.wide);
+            assert_eq!(raw.has_hyperlink(), basic.has_hyperlink);
+            assert_eq!(raw.style_id() != 0, basic.has_styling);
+            assert_eq!(raw.content_bg_color(), cells.content_bg_color().unwrap());
+        }
     }
 }

@@ -111,6 +111,7 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
         native_graphics: Default::default(),
         interactive_input_deadlines: HashMap::new(),
         interactive_render_budget: None,
+        smooth_scroll: SmoothScrollAnimator::default(),
         #[cfg(unix)]
         next_client_id: 1,
         foreground_client_id: None,
@@ -3792,6 +3793,225 @@ async fn client_shell_split_echo_bypasses_cadence_with_bounded_visible_burst() {
         .set_immediate_pty_sources(HashSet::from([pane_id]));
     assert!(server.can_render_interactive(start + Duration::from_millis(33)));
     assert!(!server.can_render_interactive(start + Duration::from_millis(38)));
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
+async fn client_shell_forwarded_mouse_wheel_arms_interactive_render_window() {
+    let mut server = test_headless_server();
+    let mut input_rx = install_focused_test_runtime(&mut server, b"\x1b[?1000h\x1b[?1006h");
+    let pane_id = server.app.state.workspaces[0].tabs[0].root_pane;
+    let public_pane_id = server.app.public_pane_id(0, pane_id).unwrap();
+    let (_control_rx, render_rx) = connect_matching_test_shell(&mut server, 1);
+    server.render_and_stream();
+    recv_pane_surface(&render_rx, "initial mouse-reporting surface");
+    server.sync_immediate_pty_sources();
+    server.app.render_dirty.take();
+
+    assert_eq!(
+        server.handle_server_event_with_render_impact(ServerEvent::ClientShellPaneInput {
+            client_id: 1,
+            pane_id: public_pane_id,
+            events: vec![crate::protocol::ClientPaneInputEvent::Mouse {
+                kind: crate::protocol::ClientMouseKind::ScrollUp,
+                position: crate::protocol::ClientMousePosition::Cell { column: 4, row: 2 },
+                geometry: None,
+                modifiers: 0,
+                lines: 3,
+            }],
+        }),
+        RenderImpact::None
+    );
+    assert!(
+        !input_rx
+            .try_recv()
+            .expect("forwarded wheel bytes")
+            .is_empty(),
+        "wheel event should forward to mouse-reporting pane"
+    );
+    assert!(
+        server.interactive_input_deadlines.contains_key(&pane_id),
+        "forwarded wheel input must arm interactive render window"
+    );
+
+    let now = Instant::now();
+    server.app.record_render_attempt(now, true);
+    server.app.render_dirty.request_pty(pane_id);
+    assert!(!server.app.can_render_now(now + Duration::from_millis(2)));
+    assert!(server.can_render_interactive(now + Duration::from_millis(2)));
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
+async fn client_shell_native_scrollback_uses_retained_surface_fast_path() {
+    let mut server = test_headless_server();
+    server.app.state.smooth_scroll = false;
+    let mut workspace = crate::workspace::Workspace::test_new("scrollback-retained");
+    let pane_id = workspace.tabs[0].root_pane;
+    let mut content = String::new();
+    for i in 0..80 {
+        content.push_str(&format!("line-{i:03}\r\n"));
+    }
+    let (runtime, _input_rx) =
+        crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+            40,
+            10,
+            10_000,
+            content.as_bytes(),
+            4,
+        );
+    workspace.insert_test_runtime(pane_id, runtime);
+    server.app.state.workspaces = vec![workspace];
+    server.app.state.active = Some(0);
+    server.app.state.selected = 0;
+    let public_pane_id = server.app.public_pane_id(0, pane_id).unwrap();
+    let (_control_rx, render_rx) = connect_matching_test_shell(&mut server, 1);
+    server.render_and_stream();
+    recv_pane_surface(&render_rx, "initial scrollback surface");
+    server.sync_immediate_pty_sources();
+    server.app.render_dirty.take();
+
+    let now = Instant::now();
+    server.app.record_render_attempt(now, true);
+
+    assert_eq!(
+        server.handle_server_event_with_render_impact(ServerEvent::ClientShellPaneInput {
+            client_id: 1,
+            pane_id: public_pane_id,
+            events: vec![crate::protocol::ClientPaneInputEvent::Mouse {
+                kind: crate::protocol::ClientMouseKind::ScrollUp,
+                position: crate::protocol::ClientMousePosition::Cell { column: 4, row: 2 },
+                geometry: None,
+                modifiers: 0,
+                lines: 3,
+            }],
+        }),
+        RenderImpact::None,
+        "native scrollback should route through retained surface rather than full render"
+    );
+    assert!(server.app.render_dirty.is_pending());
+    assert!(server.can_render_interactive(now + Duration::from_millis(2)));
+
+    let request = server.app.render_dirty.take();
+    assert!(request.pty_sources.contains(&pane_id));
+    assert!(server.render_retained_pane_surface_and_stream(&request.pty_sources));
+    let patch = recv_pane_surface_patch(&render_rx, "retained scrollback patch");
+    assert!(!patch.rows.is_empty());
+    assert!(patch
+        .panes
+        .iter()
+        .any(|p| p.scroll.is_some_and(|s| s.offset_from_bottom == 3)));
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
+async fn client_shell_smooth_scroll_glides_one_line_at_a_time_and_cancels_on_key() {
+    let mut server = test_headless_server();
+    assert!(
+        server.app.state.smooth_scroll,
+        "smooth_scroll should be enabled by default"
+    );
+    let mut workspace = crate::workspace::Workspace::test_new("scrollback-smooth");
+    let pane_id = workspace.tabs[0].root_pane;
+    let mut content = String::new();
+    for i in 0..80 {
+        content.push_str(&format!("line-{i:03}\r\n"));
+    }
+    let (runtime, _input_rx) =
+        crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+            40,
+            10,
+            10_000,
+            content.as_bytes(),
+            4,
+        );
+    workspace.insert_test_runtime(pane_id, runtime);
+    server.app.state.workspaces = vec![workspace];
+    server.app.state.active = Some(0);
+    server.app.state.selected = 0;
+    let public_pane_id = server.app.public_pane_id(0, pane_id).unwrap();
+    let (_control_rx, render_rx) = connect_matching_test_shell(&mut server, 1);
+    server.render_and_stream();
+    recv_pane_surface(&render_rx, "initial smooth scrollback surface");
+    server.sync_immediate_pty_sources();
+    server.app.render_dirty.take();
+
+    // A 3-line wheel notch steps 1 line immediately via retained surface and queues 2 more.
+    assert_eq!(
+        server.handle_server_event_with_render_impact(ServerEvent::ClientShellPaneInput {
+            client_id: 1,
+            pane_id: public_pane_id.clone(),
+            events: vec![crate::protocol::ClientPaneInputEvent::Mouse {
+                kind: crate::protocol::ClientMouseKind::ScrollUp,
+                position: crate::protocol::ClientMousePosition::Cell { column: 4, row: 2 },
+                geometry: None,
+                modifiers: 0,
+                lines: 3,
+            }],
+        }),
+        RenderImpact::None,
+    );
+    let offset = |server: &HeadlessServer| {
+        server
+            .app
+            .state
+            .runtime_for_pane_in_workspace(&server.app.terminal_runtimes, 0, pane_id)
+            .unwrap()
+            .scroll_metrics()
+            .unwrap()
+            .offset_from_bottom
+    };
+    assert_eq!(
+        offset(&server),
+        1,
+        "first line must step immediately with zero lag"
+    );
+    assert!(server.smooth_scroll.is_active());
+
+    let mut offsets = vec![offset(&server)];
+    for _ in 0..100 {
+        let Some(deadline) = server.smooth_scroll.next_deadline() else {
+            break;
+        };
+        let (changed, full) = server.step_smooth_scroll(deadline);
+        assert!(!full, "smooth scroll tick should stay on retained surface");
+        if changed {
+            offsets.push(offset(&server));
+            let req = server.app.render_dirty.take();
+            assert!(req.pty_sources.contains(&pane_id));
+            assert!(server.render_retained_pane_surface_and_stream(&req.pty_sources));
+            let _ = recv_pane_surface_patch(&render_rx, "smooth scroll step patch");
+        }
+    }
+    assert_eq!(offsets, vec![1, 2, 3]);
+    assert!(!server.smooth_scroll.is_active());
+
+    // Start another glide, then cancel mid-flight with a text keypress.
+    server.handle_server_event_with_render_impact(ServerEvent::ClientShellPaneInput {
+        client_id: 1,
+        pane_id: public_pane_id.clone(),
+        events: vec![crate::protocol::ClientPaneInputEvent::Mouse {
+            kind: crate::protocol::ClientMouseKind::ScrollUp,
+            position: crate::protocol::ClientMousePosition::Cell { column: 4, row: 2 },
+            geometry: None,
+            modifiers: 0,
+            lines: 5,
+        }],
+    });
+    assert!(server.smooth_scroll.is_active());
+    server.handle_server_event_with_render_impact(ServerEvent::ClientShellPaneInput {
+        client_id: 1,
+        pane_id: public_pane_id,
+        events: vec![crate::protocol::ClientPaneInputEvent::TextCommit(
+            "a".to_owned(),
+        )],
+    });
+    assert!(!server.smooth_scroll.is_active());
+    assert_eq!(
+        offset(&server),
+        0,
+        "keypress must cancel glide and snap to live bottom"
+    );
     shutdown_test_runtimes(&mut server);
 }
 

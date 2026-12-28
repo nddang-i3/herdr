@@ -691,12 +691,249 @@ pub enum AttachScrollSource {
 // Server → Client messages
 // ---------------------------------------------------------------------------
 
+const INLINE_SYMBOL_CAP: usize = 14;
+
+/// Inline-optimized UTF-8 grapheme cluster for [`CellData`].
+///
+/// Stores up to 14 UTF-8 bytes inline with zero heap allocation (covering 100%
+/// of ASCII, box-drawing, CJK, and standard emoji) and spills to `Box<String>`
+/// only for rare long multi-codepoint grapheme clusters. Wire serialization is
+/// identical to `String`.
+#[derive(Clone)]
+pub struct CellSymbol(CellSymbolRepr);
+
+impl Eq for CellSymbol {}
+
+#[derive(Clone)]
+#[allow(clippy::box_collection)] // Box<String> keeps CellSymbolRepr at 16 bytes (pointer-sized spill).
+enum CellSymbolRepr {
+    Inline {
+        len: u8,
+        buf: [u8; INLINE_SYMBOL_CAP],
+    },
+    Heap(Box<String>),
+}
+
+impl CellSymbol {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self(CellSymbolRepr::Inline {
+            len: 0,
+            buf: [0; INLINE_SYMBOL_CAP],
+        })
+    }
+
+    #[inline]
+    pub const fn from_ascii(byte: u8) -> Self {
+        debug_assert!(byte.is_ascii());
+        let mut buf = [0u8; INLINE_SYMBOL_CAP];
+        buf[0] = byte;
+        Self(CellSymbolRepr::Inline { len: 1, buf })
+    }
+
+    #[inline]
+    pub fn from_str_inline(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        if bytes.len() <= INLINE_SYMBOL_CAP {
+            let mut buf = [0u8; INLINE_SYMBOL_CAP];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self(CellSymbolRepr::Inline {
+                len: bytes.len() as u8,
+                buf,
+            })
+        } else {
+            Self(CellSymbolRepr::Heap(Box::new(s.to_owned())))
+        }
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match &self.0 {
+            CellSymbolRepr::Inline { len, buf } => {
+                let slice = &buf[..usize::from(*len)];
+                debug_assert!(std::str::from_utf8(slice).is_ok());
+                // SAFETY: Every constructor guarantees `buf[..len]` is valid UTF-8
+                // (`empty`, `from_ascii`, `from_str_inline`, `From<char>`, `Decode`).
+                unsafe { std::str::from_utf8_unchecked(slice) }
+            }
+            CellSymbolRepr::Heap(s) => s.as_str(),
+        }
+    }
+}
+
+impl Default for CellSymbol {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl std::ops::Deref for CellSymbol {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for CellSymbol {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq for CellSymbol {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (
+                CellSymbolRepr::Inline { len: l1, buf: b1 },
+                CellSymbolRepr::Inline { len: l2, buf: b2 },
+            ) => l1 == l2 && b1[..usize::from(*l1)] == b2[..usize::from(*l2)],
+            _ => self.as_str() == other.as_str(),
+        }
+    }
+}
+
+impl PartialEq<str> for CellSymbol {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for CellSymbol {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for CellSymbol {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl std::hash::Hash for CellSymbol {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl std::fmt::Debug for CellSymbol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl std::fmt::Display for CellSymbol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<&str> for CellSymbol {
+    #[inline]
+    fn from(s: &str) -> Self {
+        Self::from_str_inline(s)
+    }
+}
+
+impl From<String> for CellSymbol {
+    #[inline]
+    fn from(s: String) -> Self {
+        if s.len() <= INLINE_SYMBOL_CAP {
+            Self::from_str_inline(&s)
+        } else {
+            Self(CellSymbolRepr::Heap(Box::new(s)))
+        }
+    }
+}
+
+impl From<char> for CellSymbol {
+    #[inline]
+    fn from(c: char) -> Self {
+        let mut buf = [0u8; INLINE_SYMBOL_CAP];
+        let len = c.encode_utf8(&mut buf).len() as u8;
+        Self(CellSymbolRepr::Inline { len, buf })
+    }
+}
+
+impl Serialize for CellSymbol {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for CellSymbol {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CellSymbolVisitor;
+        impl<'de> serde::de::Visitor<'de> for CellSymbolVisitor {
+            type Value = CellSymbol;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a UTF-8 cell symbol string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(CellSymbol::from_str_inline(v))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(CellSymbol::from(v))
+            }
+        }
+        deserializer.deserialize_str(CellSymbolVisitor)
+    }
+}
+
+impl<Context> bincode::Decode<Context> for CellSymbol {
+    fn decode<D: bincode::de::Decoder<Context = Context>>(
+        decoder: &mut D,
+    ) -> Result<Self, bincode::error::DecodeError> {
+        use bincode::de::read::Reader as _;
+        let len = usize::decode(decoder)?;
+        if len <= INLINE_SYMBOL_CAP {
+            let mut buf = [0u8; INLINE_SYMBOL_CAP];
+            decoder.reader().read(&mut buf[..len])?;
+            std::str::from_utf8(&buf[..len])
+                .map_err(|err| bincode::error::DecodeError::Utf8 { inner: err })?;
+            Ok(Self(CellSymbolRepr::Inline {
+                len: len as u8,
+                buf,
+            }))
+        } else {
+            bincode::de::Decoder::claim_bytes_read(decoder, len)?;
+            let mut bytes = vec![0u8; len];
+            decoder.reader().read(&mut bytes)?;
+            let s = String::from_utf8(bytes).map_err(|err| bincode::error::DecodeError::Utf8 {
+                inner: err.utf8_error(),
+            })?;
+            Ok(Self(CellSymbolRepr::Heap(Box::new(s))))
+        }
+    }
+}
+
+impl<'de, Context> bincode::BorrowDecode<'de, Context> for CellSymbol {
+    fn borrow_decode<D: bincode::de::BorrowDecoder<'de, Context = Context>>(
+        decoder: &mut D,
+    ) -> Result<Self, bincode::error::DecodeError> {
+        <Self as bincode::Decode<Context>>::decode(decoder)
+    }
+}
+
 /// A single cell in a rendered frame, serialized independently from ratatui's
 /// `Cell` type to keep the wire protocol stable.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, bincode::Decode)]
 pub struct CellData {
     /// Grapheme cluster displayed in this cell (usually 1–2 chars).
-    pub symbol: String,
+    pub symbol: CellSymbol,
     /// Foreground color as a packed u32 (0xAARRGGBB or ratatui Color index).
     pub fg: u32,
     /// Background color as a packed u32.
@@ -710,6 +947,7 @@ pub struct CellData {
 }
 
 impl Clone for CellData {
+    #[inline]
     fn clone(&self) -> Self {
         Self {
             symbol: self.symbol.clone(),
@@ -717,17 +955,22 @@ impl Clone for CellData {
         }
     }
 
+    #[inline]
     fn clone_from(&mut self, source: &Self) {
-        let mut symbol = std::mem::take(&mut self.symbol);
-        symbol.clone_from(&source.symbol);
-        *self = Self { symbol, ..*source };
+        self.symbol = source.symbol.clone();
+        self.fg = source.fg;
+        self.bg = source.bg;
+        self.modifier = source.modifier;
+        self.skip = source.skip;
+        self.hyperlink = source.hyperlink;
     }
 }
 
 impl CellData {
+    #[inline]
     pub(crate) fn from_ratatui_cell(cell: &ratatui::buffer::Cell) -> Self {
         Self {
-            symbol: cell.symbol().to_owned(),
+            symbol: CellSymbol::from_str_inline(cell.symbol()),
             fg: color_to_u32(cell.fg),
             bg: color_to_u32(cell.bg),
             modifier: modifier_to_u16(cell.modifier),
@@ -852,7 +1095,7 @@ impl FrameData {
                     let uri = self.hyperlinks.get(cell.hyperlink? as usize)?;
                     let x = u16::try_from(index % usize::from(width)).ok()?;
                     let y = u16::try_from(index / usize::from(width)).ok()?;
-                    Some(((x, y), cell.symbol.clone(), uri.clone()))
+                    Some(((x, y), cell.symbol.as_str().to_owned(), uri.clone()))
                 })
                 .collect::<Vec<_>>()
         };
@@ -3073,9 +3316,9 @@ mod tests {
         let cells: Vec<CellData> = (0..(width as usize) * (height as usize))
             .map(|i| CellData {
                 symbol: if i % 256 < 32 {
-                    " ".to_owned()
+                    " ".into()
                 } else {
-                    format!("{:03}", i % 1000)
+                    format!("{:03}", i % 1000).into()
                 },
                 fg: color_to_u32(Color::Rgb((i % 256) as u8, ((i / 256) % 256) as u8, 128)),
                 bg: color_to_u32(Color::Indexed((i % 256) as u8)),
@@ -3670,6 +3913,35 @@ mod tests {
             buf[..to_read].copy_from_slice(&self.data[self.pos..self.pos + to_read]);
             self.pos += to_read;
             Ok(to_read)
+        }
+    }
+
+    #[test]
+    fn cell_symbol_inline_size_and_wire_compat() {
+        assert_eq!(std::mem::size_of::<CellSymbol>(), 16);
+        for sample in [
+            "",
+            " ",
+            "A",
+            "→",
+            "🦀",
+            "12345678901234",
+            "12345678901234567890",
+        ] {
+            let sym = CellSymbol::from(sample);
+            assert_eq!(sym.as_str(), sample);
+            // Must serialize bit-for-bit identically to String under bincode.
+            let bytes_sym =
+                bincode::serde::encode_to_vec(&sym, bincode::config::standard()).unwrap();
+            let bytes_str =
+                bincode::serde::encode_to_vec(sample, bincode::config::standard()).unwrap();
+            assert_eq!(bytes_sym, bytes_str);
+            let (decoded_serde, _): (CellSymbol, usize) =
+                bincode::serde::decode_from_slice(&bytes_str, bincode::config::standard()).unwrap();
+            assert_eq!(decoded_serde, sym);
+            let (decoded_bincode, _): (CellSymbol, usize) =
+                bincode::decode_from_slice(&bytes_str, bincode::config::standard()).unwrap();
+            assert_eq!(decoded_bincode, sym);
         }
     }
 }

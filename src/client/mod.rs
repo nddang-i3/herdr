@@ -453,8 +453,11 @@ async fn run_client_loop(
     let is_remote_client = is_remote_client_process();
     let local_unavailable = initial.is_none();
 
+    let mut blit_encoder = render_ansi::BlitEncoder::new();
+    blit_encoder.set_left_right_margin_supported(_terminal_guard.host_left_right_margin());
+
     let mut state = ClientState {
-        blit_encoder: render_ansi::BlitEncoder::new(),
+        blit_encoder,
         image_files: image_files::FileTransport::from_environment(),
         mouse_capture_active: config.mouse_capture_active,
         endpoint_mouse_capture_requested: false,
@@ -1450,6 +1453,7 @@ async fn run_client_loop(
                 endpoint_id,
                 generation,
                 message,
+                surface_scrolls,
             } => {
                 if !write_stream.accepts(&endpoint_id, generation) {
                     continue;
@@ -1582,10 +1586,9 @@ async fn run_client_loop(
                     ServerMessage::PaneSurfacePatch(patch) => {
                         let patch_started = crate::render_prof::timer();
                         let apply_started = crate::render_prof::timer();
-                        let outcome = state
-                            .shell
-                            .as_mut()
-                            .map(|shell| shell.apply_pane_surface_patch(patch));
+                        let outcome = state.shell.as_mut().map(|shell| {
+                            shell.apply_pane_surface_scroll_patch(surface_scrolls, patch)
+                        });
                         crate::render_prof::duration_since(
                             "client_surface_patch.apply",
                             apply_started,

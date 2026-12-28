@@ -97,7 +97,27 @@ impl Decoder {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn decode(&mut self, message: ServerMessage) -> Result<ServerMessage, String> {
+        if let ServerMessage::EndpointControl { kind, data } = &message {
+            if kind == super::surface_scroll::MESSAGE_KIND {
+                if !self.surface_scroll {
+                    return Err("surface scroll was not negotiated".into());
+                }
+                return self
+                    .decode_scroll(data)
+                    .map(ServerMessage::PaneSurfacePatch);
+            }
+        }
+        self.decode_compact(message).map(|(msg, _)| msg)
+    }
+
+    /// Decodes a message while preserving compact [`super::surface_scroll::SurfaceScroll`]
+    /// shifts alongside residual patch rows so the client can use hardware scroll regions.
+    pub(crate) fn decode_compact(
+        &mut self,
+        message: ServerMessage,
+    ) -> Result<(ServerMessage, Vec<super::surface_scroll::SurfaceScroll>), String> {
         let message = match message {
             ServerMessage::EndpointControl { kind, data }
                 if kind == super::surface_delta::MESSAGE_KIND =>
@@ -105,7 +125,9 @@ impl Decoder {
                 if !self.surface_delta {
                     return Err("surface delta was not negotiated".into());
                 }
-                return self.decode_delta(&data).map(ServerMessage::PaneSurface);
+                return self
+                    .decode_delta(&data)
+                    .map(|surface| (ServerMessage::PaneSurface(surface), Vec::new()));
             }
             ServerMessage::EndpointControl { kind, data }
                 if kind == super::surface_scroll::MESSAGE_KIND =>
@@ -114,8 +136,8 @@ impl Decoder {
                     return Err("surface scroll was not negotiated".into());
                 }
                 return self
-                    .decode_scroll(&data)
-                    .map(ServerMessage::PaneSurfacePatch);
+                    .decode_scroll_compact(&data)
+                    .map(|sp| (ServerMessage::PaneSurfacePatch(sp.patch), sp.scrolls));
             }
             ServerMessage::EndpointControl { kind, data } if kind == MESSAGE_KIND => {
                 let reuse: SurfaceReuse<PaneSurfaceFrame> = serde_json::from_str(&data)
@@ -139,7 +161,7 @@ impl Decoder {
                 if self.surface_delta {
                     base.popup = popup_baseline(&surface);
                 }
-                return Ok(ServerMessage::PaneSurface(surface));
+                return Ok((ServerMessage::PaneSurface(surface), Vec::new()));
             }
             message => message,
         };
@@ -179,9 +201,27 @@ impl Decoder {
             }
             _ => {}
         }
-        Ok(message)
+        Ok((message, Vec::new()))
     }
 
+    fn decode_scroll_compact(
+        &mut self,
+        data: &str,
+    ) -> Result<super::surface_scroll::ScrollPatch, String> {
+        let Some(base) = &mut self.baseline else {
+            return Err("surface scroll without a baseline".into());
+        };
+        let scroll = super::surface_scroll::decode(data)?;
+        if !base.matches_patch(&scroll.patch) {
+            return Err("surface scroll does not match its baseline".into());
+        }
+        let compact =
+            super::surface_scroll::apply_compact(&mut base.cells, base.width, base.height, scroll)?;
+        base.surface_revision = compact.patch.surface_revision;
+        Ok(compact)
+    }
+
+    #[cfg(test)]
     fn decode_scroll(&mut self, data: &str) -> Result<super::PaneSurfacePatch, String> {
         let Some(base) = &mut self.baseline else {
             return Err("surface scroll without a baseline".into());

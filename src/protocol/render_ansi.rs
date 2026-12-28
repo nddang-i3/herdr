@@ -32,6 +32,7 @@ use std::io::Write;
 use unicode_width::UnicodeWidthStr;
 
 use crate::protocol::{
+    surface_scroll::{self, SurfaceScroll},
     underline_style_from_modifier, CellData, CursorState, FrameData, PaneSurfacePatchRow,
 };
 
@@ -62,11 +63,16 @@ pub(crate) struct BlitEncoder {
     last_visible_cursor: Option<(u16, u16)>,
     last_cursor_shape: u8,
     suppress_visible_cursor: bool,
+    left_right_margin_supported: bool,
 }
 
 impl BlitEncoder {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn set_left_right_margin_supported(&mut self, supported: bool) {
+        self.left_right_margin_supported = supported;
     }
 
     pub(crate) fn encode(&self, frame: &FrameData, repaint: bool) -> EncodedBlit {
@@ -96,7 +102,11 @@ impl BlitEncoder {
         let prof_stats =
             crate::render_prof::enabled().then(|| compute_prof_blit_stats(frame, prev, full));
         let prof_started = crate::render_prof::timer();
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(if full {
+            frame.cells.len().saturating_mul(2).max(256)
+        } else {
+            1024
+        });
         let mut next_last_visible_cursor = self.last_visible_cursor;
         let mut next_last_cursor_shape = self.last_cursor_shape;
         blit_frame_to_with_cursor_memory_and_clear_policy(
@@ -141,6 +151,68 @@ impl BlitEncoder {
         self.last_frame.as_ref() == Some(frame)
     }
 
+    pub(crate) fn encode_scroll_patch(
+        &self,
+        scrolls: &[SurfaceScroll],
+        rows: &[PaneSurfacePatchRow],
+        cursor: Option<CursorState>,
+        suppress_visible_cursor: bool,
+    ) -> Option<EncodedBlit> {
+        if scrolls.is_empty() {
+            return self.encode_patch(rows, cursor, suppress_visible_cursor);
+        }
+        let frame = self.last_frame.as_ref()?;
+        if !scrolls
+            .iter()
+            .all(|s| surface_scroll::scroll_fits(s, frame.width, frame.height))
+            || !surface_scroll::scrolls_disjoint(scrolls)
+            || rows.iter().any(|row| !patch_row_fits(frame, row))
+            || patch_rows_overlap(rows)
+        {
+            return None;
+        }
+        let can_hw_scroll = !suppress_visible_cursor
+            && scrolls.iter().all(|s| {
+                let full_width = s.rect.x == 0 && s.rect.width == frame.width;
+                (full_width || (self.left_right_margin_supported && s.rect.width >= 2))
+                    && !rect_has_hyperlinks(frame, s.rect)
+            });
+        if !can_hw_scroll {
+            let expanded = surface_scroll::expand_rows_against_grid(
+                &frame.cells,
+                frame.width,
+                frame.height,
+                scrolls,
+                rows,
+            )?;
+            return self.encode_patch(&expanded, cursor, suppress_visible_cursor);
+        }
+
+        let cell_count: usize = rows.iter().map(|r| r.cells.len()).sum();
+        let mut bytes = Vec::with_capacity(cell_count.saturating_mul(2).max(512));
+        let mut next_last_visible_cursor = self.last_visible_cursor;
+        let mut next_last_cursor_shape = self.last_cursor_shape;
+        blit_scroll_patch_to(
+            &mut bytes,
+            frame,
+            scrolls,
+            rows,
+            cursor,
+            &mut next_last_visible_cursor,
+            &mut next_last_cursor_shape,
+            repeat_ime_anchor_after_sync(),
+            suppress_visible_cursor,
+        );
+        crate::render_prof::event("ansi_encode.hw_scroll");
+        Some(EncodedBlit {
+            bytes,
+            full: false,
+            next_last_visible_cursor,
+            next_last_cursor_shape,
+            suppress_visible_cursor,
+        })
+    }
+
     pub(crate) fn encode_patch(
         &self,
         rows: &[PaneSurfacePatchRow],
@@ -164,7 +236,8 @@ impl BlitEncoder {
                 suppress_visible_cursor,
             });
         }
-        let mut bytes = Vec::new();
+        let cell_count: usize = rows.iter().map(|r| r.cells.len()).sum();
+        let mut bytes = Vec::with_capacity(cell_count.saturating_mul(2).max(256));
         let mut next_last_visible_cursor = self.last_visible_cursor;
         let mut next_last_cursor_shape = self.last_cursor_shape;
         blit_patch_to(
@@ -229,6 +302,35 @@ impl BlitEncoder {
         Some(rows)
     }
 
+    pub(crate) fn commit_scroll_patch(
+        &mut self,
+        scrolls: &[SurfaceScroll],
+        rows: &[PaneSurfacePatchRow],
+        cursor: Option<CursorState>,
+        encoded: EncodedBlit,
+    ) -> bool {
+        let Some(frame) = self.last_frame.as_mut() else {
+            return false;
+        };
+        for scroll in scrolls {
+            surface_scroll::apply_scroll(&mut frame.cells, frame.width, scroll);
+        }
+        for row in rows {
+            let start = usize::from(row.y) * usize::from(frame.width) + usize::from(row.x);
+            let end = start + row.cells.len();
+            let Some(target) = frame.cells.get_mut(start..end) else {
+                return false;
+            };
+            target.clone_from_slice(&row.cells);
+        }
+        frame.cursor = cursor;
+        self.last_visible_cursor = encoded.next_last_visible_cursor;
+        self.last_cursor_shape = encoded.next_last_cursor_shape;
+        self.suppress_visible_cursor = encoded.suppress_visible_cursor;
+        true
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn commit_patch(
         &mut self,
         rows: &[PaneSurfacePatchRow],
@@ -603,6 +705,225 @@ fn patch_row_fits(frame: &FrameData, row: &PaneSurfacePatchRow) -> bool {
         .is_some_and(|cells| cells.iter().all(|cell| cell.hyperlink.is_none()))
 }
 
+fn rect_has_hyperlinks(frame: &FrameData, rect: crate::protocol::SurfaceRect) -> bool {
+    if frame.hyperlinks.is_empty() {
+        return false;
+    }
+    let width = usize::from(frame.width);
+    for y in rect.y..rect.y + rect.height {
+        let start = usize::from(y) * width + usize::from(rect.x);
+        let end = start + usize::from(rect.width);
+        if frame.cells[start..end]
+            .iter()
+            .any(|cell| cell.hyperlink.is_some())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the inclusive-exclusive `[y_start, y_end)` row range vacated (cleared to
+/// default blank) by a VT100 `SU` (`shift > 0`) or `SD` (`shift < 0`) scroll.
+fn scroll_vacated_row_range(scroll: &SurfaceScroll) -> (u16, u16) {
+    let dist = scroll.shift.unsigned_abs();
+    if scroll.shift > 0 {
+        (
+            scroll.rect.y + scroll.rect.height - dist,
+            scroll.rect.y + scroll.rect.height,
+        )
+    } else {
+        (scroll.rect.y, scroll.rect.y + dist)
+    }
+}
+
+/// Looks up the pre-scroll source row in `frame` that `apply_scroll` places at `y`.
+fn pre_scroll_source_cell<'a>(
+    frame: &'a FrameData,
+    scrolls: &[SurfaceScroll],
+    scroll_orders: &[Vec<u16>],
+    col: u16,
+    y: u16,
+) -> &'a CellData {
+    for (scroll, order) in scrolls.iter().zip(scroll_orders) {
+        let r = scroll.rect;
+        if col >= r.x && col < r.x + r.width && y >= r.y && y < r.y + r.height {
+            let src_y = r.y + order[usize::from(y - r.y)];
+            return &frame.cells[usize::from(src_y) * usize::from(frame.width) + usize::from(col)];
+        }
+    }
+    &frame.cells[usize::from(y) * usize::from(frame.width) + usize::from(col)]
+}
+
+#[inline]
+fn is_default_blank_cell(cell: &CellData) -> bool {
+    !cell.skip
+        && cell.fg == 0
+        && cell.bg == 0
+        && cell.modifier == 0
+        && cell.hyperlink.is_none()
+        && cell.symbol.as_str() == " "
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_scroll_patch_to(
+    mut writer: impl Write,
+    frame: &FrameData,
+    scrolls: &[SurfaceScroll],
+    rows: &[PaneSurfacePatchRow],
+    cursor: Option<CursorState>,
+    last_visible_cursor: &mut Option<(u16, u16)>,
+    last_cursor_shape: &mut u8,
+    repeat_ime_anchor: bool,
+    suppress_visible_cursor: bool,
+) {
+    // Begin synchronized output, hide cursor, clear OSC 8, reset SGR so SU/SD vacates
+    // rows with default terminal background.
+    let _ = writer.write_all(b"\x1b[?2026h\x1b[?25l\x1b]8;;\x1b\\\x1b[0m");
+
+    for scroll in scrolls {
+        let r = scroll.rect;
+        let partial_width = r.x > 0 || r.width < frame.width;
+        if partial_width {
+            let left = r.x + 1;
+            let right = r.x + r.width;
+            let _ = write!(writer, "\x1b[?69h\x1b[{left};{right}s");
+        }
+        let top = r.y + 1;
+        let bottom = r.y + r.height;
+        let dist = scroll.shift.unsigned_abs();
+        if scroll.shift > 0 {
+            let _ = write!(writer, "\x1b[{top};{bottom}r\x1b[{dist}S\x1b[r");
+        } else {
+            let _ = write!(writer, "\x1b[{top};{bottom}r\x1b[{dist}T\x1b[r");
+        }
+        if partial_width {
+            let _ = writer.write_all(b"\x1b[?69l");
+        }
+    }
+
+    let scroll_orders: Vec<Vec<u16>> = scrolls
+        .iter()
+        .map(|scroll| {
+            let mut order: Vec<u16> = (0..scroll.rect.height).collect();
+            surface_scroll::for_each_swap(usize::from(scroll.rect.height), scroll.shift, |a, b| {
+                order.swap(a, b);
+            });
+            order
+        })
+        .collect();
+
+    let mut last_sgr = String::new();
+    let mut last_style = None;
+    let mut active_hyperlink = None;
+
+    // 1. Paint every vacated row completely (skipping only cells that are default blank,
+    //    since SU/SD cleared vacated rows to default blank — NOT to the rotated rows).
+    for scroll in scrolls {
+        let r = scroll.rect;
+        let (vac_start, vac_end) = scroll_vacated_row_range(scroll);
+        let r_end_x = r.x + r.width;
+        for y in vac_start..vac_end {
+            let mut to_skip = 0usize;
+            let mut next_inline_col = None;
+            for col in r.x..r_end_x {
+                // Overlay any residual patch row covering (col, y) on top of the rotated cell.
+                let cell = rows
+                    .iter()
+                    .rev()
+                    .find(|row| {
+                        row.y == y && col >= row.x && usize::from(col - row.x) < row.cells.len()
+                    })
+                    .map(|row| &row.cells[usize::from(col - row.x)])
+                    .unwrap_or_else(|| {
+                        pre_scroll_source_cell(frame, scrolls, &scroll_orders, col, y)
+                    });
+                if !cell.skip && !is_default_blank_cell(cell) && to_skip == 0 {
+                    let cursor_position = (next_inline_col != Some(col)).then_some((col, y));
+                    write_cell(
+                        &mut writer,
+                        cursor_position,
+                        cell,
+                        &mut last_sgr,
+                        &mut last_style,
+                        &mut active_hyperlink,
+                        frame,
+                    );
+                    next_inline_col = (cell.symbol.is_ascii() && cell_width(cell) == 1)
+                        .then_some(col.saturating_add(1));
+                }
+                to_skip = cell_width(cell).saturating_sub(1);
+            }
+        }
+    }
+
+    // 2. Paint any residual patch spans outside the vacated regions (e.g. scrollbar updates
+    //    or mid-pane edits on kept rows), diffing against the post-scroll terminal grid.
+    let in_vacated = |col: u16, y: u16| -> bool {
+        scrolls.iter().any(|scroll| {
+            let (vs, ve) = scroll_vacated_row_range(scroll);
+            y >= vs && y < ve && col >= scroll.rect.x && col < scroll.rect.x + scroll.rect.width
+        })
+    };
+    for row in rows {
+        let mut invalidated = 0usize;
+        let mut to_skip = 0usize;
+        let mut next_inline_col = None;
+        for (offset, cell) in row.cells.iter().enumerate() {
+            let col = row.x + offset as u16;
+            if in_vacated(col, row.y) {
+                next_inline_col = None;
+                invalidated = 0;
+                to_skip = 0;
+                continue;
+            }
+            let prev_cell = pre_scroll_source_cell(frame, scrolls, &scroll_orders, col, row.y);
+            if !cell.skip && (!cells_equal(cell, prev_cell) || invalidated > 0) && to_skip == 0 {
+                let cursor_position =
+                    (next_inline_col != Some(col) || invalidated > 0).then_some((col, row.y));
+                write_cell(
+                    &mut writer,
+                    cursor_position,
+                    cell,
+                    &mut last_sgr,
+                    &mut last_style,
+                    &mut active_hyperlink,
+                    frame,
+                );
+                next_inline_col = (cell.symbol.is_ascii() && cell_width(cell) == 1)
+                    .then_some(col.saturating_add(1));
+            }
+            to_skip = cell_width(cell).saturating_sub(1);
+            let affected_width = cmp::max(cell_width(cell), cell_width(prev_cell));
+            invalidated = cmp::max(affected_width, invalidated).saturating_sub(1);
+        }
+    }
+
+    close_hyperlink(&mut writer, &mut active_hyperlink);
+    if !last_sgr.is_empty() {
+        let _ = writer.write_all(b"\x1b[0m");
+    }
+
+    let cursor_frame = FrameData {
+        cells: Vec::new(),
+        width: frame.width,
+        height: frame.height,
+        cursor,
+        hyperlinks: Vec::new(),
+        graphics: Vec::new(),
+    };
+    let mut host_cursor = resolve_host_cursor_state(&cursor_frame, last_visible_cursor);
+    if suppress_visible_cursor && host_cursor.visible {
+        host_cursor.visible = false;
+    }
+    write_host_cursor_state(&mut writer, host_cursor, last_cursor_shape);
+    let _ = writer.write_all(b"\x1b[?2026l");
+    if repeat_ime_anchor {
+        write_ime_anchor_cursor_state(&mut writer, host_cursor);
+    }
+    let _ = writer.flush();
+}
+
 fn blit_patch_to(
     mut writer: impl Write,
     frame: &FrameData,
@@ -747,7 +1068,15 @@ fn repeat_ime_anchor_after_sync() -> bool {
 }
 
 /// Writes all cells in the frame (full redraw).
+#[inline]
 fn cell_width(cell: &CellData) -> usize {
+    let bytes = cell.symbol.as_bytes();
+    if bytes.len() == 1 && (0x20..=0x7E).contains(&bytes[0]) {
+        return 1;
+    }
+    if bytes.is_empty() {
+        return 0;
+    }
     if is_halfwidth_katakana_voiced_grapheme(&cell.symbol) {
         return 2;
     }
@@ -1074,7 +1403,7 @@ mod tests {
 
     fn make_cell(symbol: &str, fg: u32, bg: u32, modifier: u16) -> CellData {
         CellData {
-            symbol: symbol.to_owned(),
+            symbol: symbol.into(),
             fg,
             bg,
             modifier,
@@ -2489,5 +2818,170 @@ mod tests {
             output_str.contains("\x1b[1;2H"),
             "cells hidden by a previous halfwidth voiced kana must be redrawn when visible"
         );
+    }
+
+    #[test]
+    fn hw_scroll_declrmm_matches_real_ghostty_terminal_for_up_and_down_scrolls() {
+        let width: u16 = 40;
+        let height: u16 = 12;
+        let pane_rect = crate::protocol::SurfaceRect {
+            x: 8,
+            y: 1,
+            width: 30,
+            height: 10,
+        };
+        let fg_rgb = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(130, 170, 255));
+        let sb_fg = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(200, 200, 200));
+
+        let build_frame = |pane_lines: &[&str], sb_row: u16| -> FrameData {
+            let mut cells = vec![make_cell(" ", 0, 0, 0); usize::from(width) * usize::from(height)];
+            // Fixed header (row 0) and sidebar (cols 0..8)
+            for y in 0..height {
+                let label = format!("SB{:02} |  ", y);
+                for (x, ch) in label.chars().enumerate() {
+                    cells[usize::from(y) * usize::from(width) + x] =
+                        make_cell(&ch.to_string(), sb_fg, 0, 0);
+                }
+            }
+            for (local_y, text) in pane_lines.iter().enumerate() {
+                let y = usize::from(pane_rect.y) + local_y;
+                for (local_x, ch) in text.chars().enumerate().take(usize::from(pane_rect.width)) {
+                    cells[y * usize::from(width) + usize::from(pane_rect.x) + local_x] =
+                        make_cell(&ch.to_string(), fg_rgb, 0, 0);
+                }
+            }
+            // Right-edge scrollbar at col 38
+            cells[usize::from(sb_row) * usize::from(width) + 38] = make_cell("#", sb_fg, 0, 0);
+            FrameData {
+                cells,
+                width,
+                height,
+                cursor: None,
+                hyperlinks: Vec::new(),
+                graphics: Vec::new(),
+            }
+        };
+
+        let initial_lines = [
+            "L000010 IDENTICAL_TOP_BOT",
+            "L000011 alpha",
+            "L000012 beta",
+            "L000013 gamma",
+            "L000014 delta",
+            "L000015 epsilon",
+            "L000016 zeta",
+            "L000017 eta",
+            "L000018 theta",
+            "L000019 iota",
+        ];
+        // Scroll down (shift = -3, viewing older lines at top, including a line matching row 9!)
+        let after_down_lines = [
+            "L000019 iota",
+            "L000008 older_b",
+            "L000009 older_c",
+            "L000010 IDENTICAL_TOP_BOT",
+            "L000011 alpha",
+            "L000012 beta",
+            "L000013 gamma",
+            "L000014 delta",
+            "L000015 epsilon",
+            "L000016 zeta",
+        ];
+        // Scroll up (shift = +3, returning toward newer lines)
+        let after_up_lines = [
+            "L000010 IDENTICAL_TOP_BOT",
+            "L000011 alpha",
+            "L000012 beta",
+            "L000013 gamma",
+            "L000014 delta",
+            "L000015 epsilon",
+            "L000016 zeta",
+            "L000017 new_a",
+            "L000018 new_b",
+            "L000019 iota",
+        ];
+
+        let f0 = build_frame(&initial_lines, 9);
+        let f1 = build_frame(&after_down_lines, 5);
+        let f2 = build_frame(&after_up_lines, 9);
+
+        let mut ghostty = crate::ghostty::Terminal::new(width, height, 0).unwrap();
+        let mut enc = BlitEncoder::new();
+        enc.set_left_right_margin_supported(true);
+
+        // Initial full paint
+        let e0 = enc.encode(&f0, true);
+        ghostty.write(&e0.bytes);
+        enc.commit(f0.clone(), e0);
+
+        // Helper: build compact (scroll, residual_rows) exactly like surface_scroll does
+        let step = |ghostty: &mut crate::ghostty::Terminal,
+                    enc: &mut BlitEncoder,
+                    prev: &FrameData,
+                    next: &FrameData,
+                    shift: i16| {
+            let scroll = SurfaceScroll {
+                rect: pane_rect,
+                shift,
+            };
+            let mut rotated = prev.cells.clone();
+            surface_scroll::apply_scroll(&mut rotated, width, &scroll);
+            let mut residual = Vec::new();
+            for y in 0..height {
+                let row_start = usize::from(y) * usize::from(width);
+                let mut x = 0usize;
+                while x < usize::from(width) {
+                    if rotated[row_start + x] == next.cells[row_start + x] {
+                        x += 1;
+                        continue;
+                    }
+                    let start = x;
+                    while x < usize::from(width)
+                        && rotated[row_start + x] != next.cells[row_start + x]
+                    {
+                        x += 1;
+                    }
+                    residual.push(PaneSurfacePatchRow {
+                        x: start as u16,
+                        y,
+                        cells: next.cells[row_start + start..row_start + x].to_vec(),
+                    });
+                }
+            }
+            let hw = enc
+                .encode_scroll_patch(&[scroll], &residual, None, false)
+                .expect("hw scroll encode");
+            let plain = enc.encode(next, false);
+            assert!(
+                hw.bytes.len() < plain.bytes.len(),
+                "hw scroll ({}B) must be smaller than plain cell diff ({}B)",
+                hw.bytes.len(),
+                plain.bytes.len()
+            );
+            ghostty.write(&hw.bytes);
+            assert!(enc.commit_scroll_patch(&[scroll], &residual, None, hw));
+
+            // Compare real Ghostty viewport text row-by-row against expected FrameData!
+            let actual = ghostty
+                .read_text_viewport((0, 0), (width - 1, u32::from(height - 1)), false)
+                .unwrap();
+            let actual_lines: Vec<&str> = actual.lines().collect();
+            for y in 0..usize::from(height) {
+                let expected: String = next.cells
+                    [y * usize::from(width)..(y + 1) * usize::from(width)]
+                    .iter()
+                    .map(|c| c.symbol.as_str())
+                    .collect();
+                let got = actual_lines.get(y).copied().unwrap_or("");
+                assert_eq!(
+                    got.trim_end(),
+                    expected.trim_end(),
+                    "row {y} mismatch after shift={shift}"
+                );
+            }
+        };
+
+        step(&mut ghostty, &mut enc, &f0, &f1, -3);
+        step(&mut ghostty, &mut enc, &f1, &f2, 3);
     }
 }

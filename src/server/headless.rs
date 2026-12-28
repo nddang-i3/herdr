@@ -66,9 +66,10 @@ use crate::server::notifications::{
 use crate::server::pane_input::{
     apply_client_pane_input_events, apply_client_popup_input_events,
     apply_client_terminal_input_events, apply_terminal_attach_input, apply_terminal_attach_scroll,
-    terminal_attach_mouse_position,
+    terminal_attach_mouse_position, PaneInputOutcome,
 };
 use crate::server::shutdown::{ServerStop, ShutdownReason};
+use crate::server::smooth_scroll::SmoothScrollAnimator;
 use crate::server::socket_paths::{
     client_socket_path, prepare_socket_path, restrict_socket_permissions,
 };
@@ -204,6 +205,7 @@ pub struct HeadlessServer {
     native_graphics: native_graphics::NativeGraphics,
     interactive_input_deadlines: HashMap<crate::layout::PaneId, Instant>,
     interactive_render_budget: Option<(Instant, u8)>,
+    smooth_scroll: SmoothScrollAnimator,
     #[cfg(unix)]
     next_client_id: u64,
     /// The client currently driving session-wide host presentation and side effects.
@@ -361,6 +363,7 @@ impl HeadlessServer {
             native_graphics: Default::default(),
             interactive_input_deadlines: HashMap::new(),
             interactive_render_budget: None,
+            smooth_scroll: SmoothScrollAnimator::default(),
             #[cfg(unix)]
             next_client_id: 1,
             foreground_client_id: None,
@@ -501,6 +504,8 @@ impl HeadlessServer {
                 needs_render = true;
                 needs_full_render = true;
                 crate::render_prof::event("full_render_cause.server_events");
+            } else if self.app.render_dirty.is_pending() {
+                needs_render = true;
             }
             if self.should_quit.load(Ordering::Acquire) {
                 continue;
@@ -533,6 +538,15 @@ impl HeadlessServer {
                 needs_render = true;
                 needs_full_render = true;
                 needs_graphics_render = false;
+            }
+
+            let (smooth_scroll_changed, smooth_scroll_full) = self.step_smooth_scroll(now);
+            if smooth_scroll_changed {
+                needs_render = true;
+                if smooth_scroll_full {
+                    needs_full_render = true;
+                    needs_graphics_render = false;
+                }
             }
 
             self.drain_client_config_reload_request();
@@ -620,6 +634,7 @@ impl HeadlessServer {
                 .pending_alt_screen_reads
                 .iter()
                 .map(|pending| pending.next_deadline())
+                .chain(self.smooth_scroll.next_deadline())
                 .fold(next_deadline, |deadline, pending| {
                     Some(deadline.map_or(pending, |current| current.min(pending)))
                 });
@@ -683,6 +698,8 @@ impl HeadlessServer {
                     if self.handle_server_event_with_render_impact(ev) == RenderImpact::Full {
                         needs_render = true;
                         needs_full_render = true;
+                    } else if self.app.render_dirty.is_pending() {
+                        needs_render = true;
                     }
                 }
                 LoopEvent::RenderRequested => {
@@ -2439,21 +2456,45 @@ impl HeadlessServer {
                     return foreground_changed | geometry_changed;
                 };
                 let scroll_before = runtime.scroll_metrics();
-                let mut keyboard_forwarded = false;
+                let smooth_enabled = self.app.state.smooth_scroll;
+                let mut outcome = PaneInputOutcome::default();
                 let input_result = apply_client_terminal_input_events(
                     runtime,
                     &events,
                     true,
-                    &mut keyboard_forwarded,
+                    smooth_enabled,
+                    &mut outcome,
                 );
-                let scroll_changed = runtime.scroll_metrics() != scroll_before;
-                if keyboard_forwarded {
-                    self.note_interactive_input(runtime_pane_id, Instant::now());
+                let now = Instant::now();
+                if outcome.cancel_smooth_scroll {
+                    self.smooth_scroll.cancel(&pane_id);
+                }
+                if outcome.host_wheel_delta != 0 {
+                    let immediate =
+                        self.smooth_scroll
+                            .push(&pane_id, outcome.host_wheel_delta, now);
+                    if immediate != 0 {
+                        let (_, hit_boundary) = Self::apply_signed_scroll_step(runtime, immediate);
+                        if hit_boundary {
+                            self.smooth_scroll.cancel(&pane_id);
+                        }
+                    }
                 }
                 if let Err(err) = input_result {
                     warn!(client_id, pane_id, err = %err, "targeted client shell input failed");
                 }
-                foreground_changed | geometry_changed || scroll_changed
+                let scroll_changed = runtime.scroll_metrics() != scroll_before;
+                if outcome.interactive_forwarded || scroll_changed {
+                    self.note_interactive_input(runtime_pane_id, now);
+                }
+                let retained_scroll = scroll_changed
+                    && !foreground_changed
+                    && !geometry_changed
+                    && self.app.state.popup_pane.is_none();
+                if retained_scroll && self.app.render_dirty.request_pty(runtime_pane_id) {
+                    self.app.render_notify.notify_one();
+                }
+                foreground_changed | geometry_changed || (scroll_changed && !retained_scroll)
             }
             ServerEvent::ClientShellPopupInput {
                 client_id,
@@ -2528,15 +2569,16 @@ impl HeadlessServer {
                     return foreground_changed | geometry_changed;
                 };
                 let scroll_before = runtime.scroll_metrics();
-                let mut keyboard_forwarded = false;
+                let mut outcome = PaneInputOutcome::default();
                 let input_result = apply_client_terminal_input_events(
                     runtime,
                     &events,
                     false,
-                    &mut keyboard_forwarded,
+                    false,
+                    &mut outcome,
                 );
                 let scroll_changed = runtime.scroll_metrics() != scroll_before;
-                if keyboard_forwarded {
+                if outcome.interactive_forwarded {
                     self.note_interactive_input(popup_pane_id, Instant::now());
                 }
                 if let Err(err) = input_result {
@@ -2928,6 +2970,9 @@ impl HeadlessServer {
         };
 
         let metadata_expired = self.app.expire_due_metadata(Instant::now());
+        if let api::schema::Method::PaneScroll(params) = &msg.request.method {
+            self.smooth_scroll.cancel(&params.pane_id);
+        }
         if let api::schema::Method::ServerLiveHandoff(params) = &msg.request.method {
             let handoff_result = self.perform_live_handoff(params.clone());
             let handoff_succeeded = handoff_result.is_ok();

@@ -122,7 +122,22 @@ pub(super) fn apply_terminal_attach_scroll(
             row: row.unwrap_or(0),
         },
         modifiers,
-    )
+        false,
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PaneInputOutcome {
+    pub(super) interactive_forwarded: bool,
+    pub(super) host_wheel_delta: i32,
+    pub(super) cancel_smooth_scroll: bool,
+}
+
+enum ScrollApplyResult {
+    Forwarded,
+    HostScrolled,
+    DeferredHostWheel(i32),
 }
 
 fn apply_scroll(
@@ -132,7 +147,8 @@ fn apply_scroll(
     lines: u16,
     position: crate::input::mouse::Position,
     modifiers: u8,
-) -> Result<(), String> {
+    defer_host_wheel: bool,
+) -> Result<ScrollApplyResult, String> {
     let wheel_kind = match direction {
         AttachScrollDirection::Up => MouseEventKind::ScrollUp,
         AttachScrollDirection::Down => MouseEventKind::ScrollDown,
@@ -146,9 +162,10 @@ fn apply_scroll(
                 AttachScrollDirection::Up => runtime.scroll_up(lines.max(1) as usize),
                 AttachScrollDirection::Down => runtime.scroll_down(lines.max(1) as usize),
             }
-            return Ok(());
+            return Ok(ScrollApplyResult::HostScrolled);
         }
-        return apply_terminal_attach_input(runtime, input);
+        apply_terminal_attach_input(runtime, input)?;
+        return Ok(ScrollApplyResult::Forwarded);
     }
 
     match runtime.wheel_routing() {
@@ -166,22 +183,34 @@ fn apply_scroll(
             runtime
                 .try_send_bytes(Bytes::from(bytes))
                 .map_err(|err| format!("terminal attach mouse wheel input failed: {err}"))?;
+            Ok(ScrollApplyResult::Forwarded)
         }
         Some(crate::pane::WheelRouting::AlternateScroll) => {
             runtime.scroll_reset();
             let Some(bytes) = runtime.encode_alternate_scroll(wheel_kind) else {
-                return Ok(());
+                return Ok(ScrollApplyResult::HostScrolled);
             };
             runtime
                 .try_send_bytes(Bytes::from(bytes))
                 .map_err(|err| format!("terminal attach alternate scroll input failed: {err}"))?;
+            Ok(ScrollApplyResult::Forwarded)
         }
-        Some(crate::pane::WheelRouting::HostScroll) | None => match direction {
-            AttachScrollDirection::Up => runtime.scroll_up(lines.max(1) as usize),
-            AttachScrollDirection::Down => runtime.scroll_down(lines.max(1) as usize),
-        },
+        Some(crate::pane::WheelRouting::HostScroll) | None => {
+            let count = lines.max(1);
+            if defer_host_wheel {
+                let signed = match direction {
+                    AttachScrollDirection::Up => i32::from(count),
+                    AttachScrollDirection::Down => -i32::from(count),
+                };
+                return Ok(ScrollApplyResult::DeferredHostWheel(signed));
+            }
+            match direction {
+                AttachScrollDirection::Up => runtime.scroll_up(count as usize),
+                AttachScrollDirection::Down => runtime.scroll_down(count as usize),
+            }
+            Ok(ScrollApplyResult::HostScrolled)
+        }
     }
-    Ok(())
 }
 
 pub(super) fn apply_terminal_attach_input(
@@ -212,25 +241,26 @@ pub(super) fn apply_client_pane_input_events(
     runtime: &crate::terminal::TerminalRuntime,
     events: &[ClientPaneInputEvent],
 ) -> Result<bool, String> {
-    let mut keyboard_forwarded = false;
-    apply_client_terminal_input_events(runtime, events, true, &mut keyboard_forwarded)?;
-    Ok(keyboard_forwarded)
+    let mut outcome = PaneInputOutcome::default();
+    apply_client_terminal_input_events(runtime, events, true, false, &mut outcome)?;
+    Ok(outcome.interactive_forwarded)
 }
 
 pub(super) fn apply_client_popup_input_events(
     runtime: &crate::terminal::TerminalRuntime,
     events: &[ClientPaneInputEvent],
 ) -> Result<bool, String> {
-    let mut keyboard_forwarded = false;
-    apply_client_terminal_input_events(runtime, events, false, &mut keyboard_forwarded)?;
-    Ok(keyboard_forwarded)
+    let mut outcome = PaneInputOutcome::default();
+    apply_client_terminal_input_events(runtime, events, false, false, &mut outcome)?;
+    Ok(outcome.interactive_forwarded)
 }
 
 pub(super) fn apply_client_terminal_input_events(
     runtime: &crate::terminal::TerminalRuntime,
     events: &[ClientPaneInputEvent],
     host_page_keys: bool,
-    keyboard_forwarded: &mut bool,
+    defer_host_wheel: bool,
+    outcome: &mut PaneInputOutcome,
 ) -> Result<(), String> {
     for event in events {
         if let ClientPaneInputEvent::Mouse {
@@ -268,14 +298,27 @@ pub(super) fn apply_client_terminal_input_events(
                     } else {
                         AttachScrollDirection::Down
                     };
-                    apply_scroll(
+                    match apply_scroll(
                         runtime,
                         AttachScrollSource::Wheel,
                         direction,
                         (*lines).max(1),
                         position,
                         modifiers.bits(),
-                    )?;
+                        defer_host_wheel,
+                    )? {
+                        ScrollApplyResult::Forwarded => {
+                            outcome.interactive_forwarded = true;
+                            outcome.cancel_smooth_scroll = true;
+                        }
+                        ScrollApplyResult::DeferredHostWheel(delta) => {
+                            outcome.host_wheel_delta =
+                                outcome.host_wheel_delta.saturating_add(delta);
+                        }
+                        ScrollApplyResult::HostScrolled => {
+                            outcome.cancel_smooth_scroll = true;
+                        }
+                    }
                     continue;
                 }
                 MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => runtime
@@ -293,10 +336,14 @@ pub(super) fn apply_client_terminal_input_events(
             if !bytes.is_empty() {
                 if kind != MouseEventKind::Moved {
                     runtime.scroll_reset();
+                    outcome.interactive_forwarded = true;
+                    outcome.cancel_smooth_scroll = true;
                 }
                 runtime
                     .try_send_bytes(Bytes::from(bytes))
                     .map_err(|err| format!("targeted pane mouse input failed: {err}"))?;
+            } else if matches!(kind, MouseEventKind::Down(_) | MouseEventKind::Drag(_)) {
+                outcome.cancel_smooth_scroll = true;
             }
             continue;
         }
@@ -312,6 +359,7 @@ pub(super) fn apply_client_terminal_input_events(
                     match key_event.kind {
                         KeyEventKind::Release => continue,
                         KeyEventKind::Press | KeyEventKind::Repeat => {
+                            outcome.cancel_smooth_scroll = true;
                             let lines = runtime.current_size().0.max(1) as usize;
                             if key_event.code == KeyCode::PageUp {
                                 runtime.scroll_up(lines);
@@ -323,23 +371,26 @@ pub(super) fn apply_client_terminal_input_events(
                     }
                 }
 
+                outcome.cancel_smooth_scroll = true;
                 runtime.scroll_reset();
                 let bytes = runtime.encode_terminal_key(key);
                 if !bytes.is_empty() {
                     runtime
                         .try_send_bytes(Bytes::from(bytes))
                         .map_err(|err| format!("targeted pane key input failed: {err}"))?;
-                    *keyboard_forwarded |= key_event.kind != KeyEventKind::Release;
+                    outcome.interactive_forwarded |= key_event.kind != KeyEventKind::Release;
                 }
             }
             crate::raw_input::RawInputEvent::Text(text) => {
+                outcome.cancel_smooth_scroll = true;
                 runtime.scroll_reset();
                 runtime
                     .try_send_bytes(Bytes::copy_from_slice(text.as_str().as_bytes()))
                     .map_err(|err| format!("targeted pane text input failed: {err}"))?;
-                *keyboard_forwarded |= !text.as_str().is_empty();
+                outcome.interactive_forwarded |= !text.as_str().is_empty();
             }
             crate::raw_input::RawInputEvent::Paste(text) => {
+                outcome.cancel_smooth_scroll = true;
                 runtime.scroll_reset();
                 runtime
                     .try_send_paste(text)

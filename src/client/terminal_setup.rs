@@ -49,6 +49,7 @@ pub(super) fn setup_terminal_with_capabilities(
     let mut terminal_guard = TerminalGuard {
         host_escape_disambiguation_active: false,
         host_sgr_pixel_mouse: None,
+        host_left_right_margin: false,
         buffered_host_input: Vec::new(),
         reset_keyboard_enhancements: false,
         reset_modify_other_keys: false,
@@ -125,6 +126,7 @@ pub(super) fn setup_terminal_with_capabilities(
 
     terminal_guard.host_escape_disambiguation_active = host_probe.escape_disambiguation;
     terminal_guard.host_sgr_pixel_mouse = host_probe.sgr_pixel_mouse;
+    terminal_guard.host_left_right_margin = host_probe.left_right_margin;
     terminal_guard.buffered_host_input = buffered_host_input;
     Ok(terminal_guard)
 }
@@ -137,6 +139,7 @@ pub(super) fn should_enable_host_color_scheme_reports(enable_client_protocols: b
 pub(super) struct TerminalGuard {
     host_escape_disambiguation_active: bool,
     host_sgr_pixel_mouse: Option<bool>,
+    host_left_right_margin: bool,
     buffered_host_input: Vec<u8>,
     reset_keyboard_enhancements: bool,
     reset_modify_other_keys: bool,
@@ -159,6 +162,7 @@ const MAX_BUFFERED_HOST_INPUT: usize = 64 * 1024;
 struct HostKeyboardProbeResponses {
     flags: Option<u16>,
     sgr_pixel_mouse_status: Option<u8>,
+    left_right_margin_status: Option<u8>,
     primary_device_attributes: bool,
 }
 
@@ -168,11 +172,13 @@ pub(super) struct HostTerminalProbe {
     pub(super) escape_disambiguation: bool,
     /// None when the host did not answer; exact pixel input stays disabled.
     pub(super) sgr_pixel_mouse: Option<bool>,
+    /// True only when the host explicitly confirmed DECLRMM (mode 69) via DECRPM.
+    pub(super) left_right_margin: bool,
 }
 
 #[cfg(not(windows))]
 fn query_host_capabilities(query_keyboard: bool) -> (HostTerminalProbe, Vec<u8>) {
-    const FULL_QUERY: &[u8] = b"\x1b[?1016$p\x1b[?u\x1b[c";
+    const FULL_QUERY: &[u8] = b"\x1b[?1016$p\x1b[?69$p\x1b[?u\x1b[c";
     const PIXEL_MOUSE_QUERY: &[u8] = b"\x1b[?1016$p\x1b[c";
 
     let mut buffered_input = Vec::new();
@@ -246,6 +252,7 @@ fn host_terminal_probe(responses: &HostKeyboardProbeResponses) -> HostTerminalPr
     HostTerminalProbe {
         escape_disambiguation: host_escape_disambiguation_confirmed(responses),
         sgr_pixel_mouse,
+        left_right_margin: matches!(responses.left_right_margin_status, Some(1 | 2)),
     }
 }
 
@@ -307,10 +314,17 @@ fn consume_host_keyboard_probe_responses(
                 break;
             };
             if final_byte == b'y' {
-                if let Some(status) = parse_sgr_pixel_mouse_status(body) {
-                    responses.sgr_pixel_mouse_status = Some(status);
-                    buffered_input.drain(start..=end + 1);
-                    continue;
+                if let Some((mode, status)) = parse_decrpm_status(body) {
+                    if mode == 1016 {
+                        responses.sgr_pixel_mouse_status = Some(status);
+                        buffered_input.drain(start..=end + 1);
+                        continue;
+                    }
+                    if mode == 69 {
+                        responses.left_right_margin_status = Some(status);
+                        buffered_input.drain(start..=end + 1);
+                        continue;
+                    }
                 }
             }
             offset += 1;
@@ -347,11 +361,11 @@ fn consume_host_keyboard_probe_responses(
 }
 
 #[cfg(not(windows))]
-fn parse_sgr_pixel_mouse_status(body: &[u8]) -> Option<u8> {
+fn parse_decrpm_status(body: &[u8]) -> Option<(u16, u8)> {
     let mut fields = body.split(|byte| *byte == b';');
-    (fields.next()? == b"1016").then_some(())?;
+    let mode = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
     let status = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
-    (fields.next().is_none() && status <= 4).then_some(status)
+    (fields.next().is_none() && status <= 4).then_some((mode, status))
 }
 
 #[cfg(not(windows))]
@@ -811,6 +825,11 @@ impl TerminalGuard {
         self.host_sgr_pixel_mouse
     }
 
+    /// Whether the host explicitly confirmed DECLRMM (left/right scroll margins, mode 69).
+    pub(super) fn host_left_right_margin(&self) -> bool {
+        self.host_left_right_margin
+    }
+
     pub(super) fn take_buffered_host_input(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.buffered_host_input)
     }
@@ -973,6 +992,7 @@ mod tests {
         TerminalGuard {
             host_escape_disambiguation_active: kitty_confirmed,
             host_sgr_pixel_mouse: None,
+            host_left_right_margin: false,
             buffered_host_input: Vec::new(),
             reset_keyboard_enhancements: client_protocols,
             reset_modify_other_keys: modify_other_keys_sequence.is_some(),

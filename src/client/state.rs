@@ -333,7 +333,11 @@ impl ClientState {
             crate::render_prof::event("client_surface_patch.fallback.repaint");
             return Ok(false);
         }
-        let rows = if self.draw_host_cursor {
+        let (scrolls, rows) = if self.draw_host_cursor {
+            if !patch.scrolls.is_empty() {
+                crate::render_prof::event("client_surface_patch.fallback.drawn_cursor_scroll");
+                return Ok(false);
+            }
             let Some(rows) = self
                 .blit_encoder
                 .patch_rows_with_drawn_cursor(&patch.rows, patch.cursor.as_ref())
@@ -341,15 +345,17 @@ impl ClientState {
                 crate::render_prof::event("client_surface_patch.fallback.drawn_cursor");
                 return Ok(false);
             };
-            rows
+            (Vec::new(), rows)
         } else {
-            patch.rows
+            (patch.scrolls, patch.rows)
         };
         let encode_started = crate::render_prof::timer();
-        let Some(encoded) =
-            self.blit_encoder
-                .encode_patch(&rows, patch.cursor.clone(), self.draw_host_cursor)
-        else {
+        let Some(encoded) = self.blit_encoder.encode_scroll_patch(
+            &scrolls,
+            &rows,
+            patch.cursor.clone(),
+            self.draw_host_cursor,
+        ) else {
             crate::render_prof::event("client_surface_patch.fallback.encode");
             return Ok(false);
         };
@@ -361,7 +367,9 @@ impl ClientState {
             stdout.flush()?;
         }
         crate::render_prof::duration_since("client_surface_patch.write", write_started);
-        let committed = self.blit_encoder.commit_patch(&rows, patch.cursor, encoded);
+        let committed =
+            self.blit_encoder
+                .commit_scroll_patch(&scrolls, &rows, patch.cursor, encoded);
         crate::render_prof::event(if committed {
             "client_surface_patch.success"
         } else {

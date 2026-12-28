@@ -40,7 +40,7 @@ pub(crate) struct ScrollPatch {
 
 /// The row swaps that define [`SurfaceScroll`]. Both peers must derive the
 /// same row order, so encoder and decoder share this one sequence.
-fn for_each_swap(height: usize, shift: i16, mut swap: impl FnMut(usize, usize)) {
+pub(crate) fn for_each_swap(height: usize, shift: i16, mut swap: impl FnMut(usize, usize)) {
     let distance = usize::from(shift.unsigned_abs());
     if shift > 0 {
         for y in 0..height - distance {
@@ -53,7 +53,7 @@ fn for_each_swap(height: usize, shift: i16, mut swap: impl FnMut(usize, usize)) 
     }
 }
 
-fn scroll_fits(scroll: &SurfaceScroll, width: u16, height: u16) -> bool {
+pub(crate) fn scroll_fits(scroll: &SurfaceScroll, width: u16, height: u16) -> bool {
     let rect = scroll.rect;
     rect.width > 0
         && rect.height >= 2
@@ -74,7 +74,7 @@ fn rects_overlap(a: SurfaceRect, b: SurfaceRect) -> bool {
 }
 
 /// Pane regions never overlap. Requiring that bounds expansion to one copy of the grid.
-fn scrolls_disjoint(scrolls: &[SurfaceScroll]) -> bool {
+pub(crate) fn scrolls_disjoint(scrolls: &[SurfaceScroll]) -> bool {
     scrolls.iter().enumerate().all(|(index, scroll)| {
         scrolls[index + 1..]
             .iter()
@@ -87,7 +87,7 @@ fn row_fits(row: &PaneSurfacePatchRow, width: u16, height: u16) -> bool {
 }
 
 /// Applies one validated scroll to a `width`-wide row-major grid.
-fn apply_scroll(cells: &mut [CellData], width: u16, scroll: &SurfaceScroll) {
+pub(crate) fn apply_scroll(cells: &mut [CellData], width: u16, scroll: &SurfaceScroll) {
     let rect = scroll.rect;
     let stride = usize::from(width);
     let row_start = |y: usize| (usize::from(rect.y) + y) * stride + usize::from(rect.x);
@@ -383,16 +383,16 @@ pub(crate) fn decode(data: &str) -> Result<ScrollPatch, String> {
     }
 }
 
-/// Applies a decoded scroll patch to a retained grid and returns the ordinary
-/// patch a receiver without scroll support would have needed. The grid is
-/// untouched when validation fails.
-pub(crate) fn apply(
+/// Applies a decoded scroll patch to a retained grid without expanding the
+/// scrolled region back into full rows. Returns the validated `ScrollPatch`
+/// carrying only the residual rows. The grid is untouched when validation fails.
+pub(crate) fn apply_compact(
     cells: &mut [CellData],
     width: u16,
     height: u16,
     scroll_patch: ScrollPatch,
-) -> Result<PaneSurfacePatch, String> {
-    let ScrollPatch { scrolls, mut patch } = scroll_patch;
+) -> Result<ScrollPatch, String> {
+    let ScrollPatch { scrolls, patch } = scroll_patch;
     if cells.len() != usize::from(width) * usize::from(height) {
         return Err("surface scroll baseline has an invalid grid".into());
     }
@@ -411,6 +411,67 @@ pub(crate) fn apply(
         let start = usize::from(row.y) * usize::from(width) + usize::from(row.x);
         cells[start..start + row.cells.len()].clone_from_slice(&row.cells);
     }
+    Ok(ScrollPatch { scrolls, patch })
+}
+
+/// Expands a compact `(scrolls, residual_rows)` update against a pre-scroll grid
+/// into disjoint ordinary `PaneSurfacePatchRow` spans (for terminals without
+/// hardware scroll-region support).
+pub(crate) fn expand_rows_against_grid(
+    pre_cells: &[CellData],
+    width: u16,
+    height: u16,
+    scrolls: &[SurfaceScroll],
+    residual_rows: &[PaneSurfacePatchRow],
+) -> Option<Vec<PaneSurfacePatchRow>> {
+    if pre_cells.len() != usize::from(width) * usize::from(height) {
+        return None;
+    }
+    if !scrolls
+        .iter()
+        .all(|scroll| scroll_fits(scroll, width, height))
+        || !scrolls_disjoint(scrolls)
+        || !residual_rows.iter().all(|row| row_fits(row, width, height))
+    {
+        return None;
+    }
+    let mut scratch = pre_cells.to_vec();
+    for scroll in scrolls {
+        apply_scroll(&mut scratch, width, scroll);
+    }
+    for row in residual_rows {
+        let start = usize::from(row.y) * usize::from(width) + usize::from(row.x);
+        scratch[start..start + row.cells.len()].clone_from_slice(&row.cells);
+    }
+    let mut rows = Vec::with_capacity(residual_rows.len());
+    for row in residual_rows {
+        rows.extend(outside_scrolls(row.clone(), scrolls));
+    }
+    for scroll in scrolls {
+        let rect = scroll.rect;
+        for y in rect.y..rect.y + rect.height {
+            let start = usize::from(y) * usize::from(width) + usize::from(rect.x);
+            rows.push(PaneSurfacePatchRow {
+                x: rect.x,
+                y,
+                cells: scratch[start..start + usize::from(rect.width)].to_vec(),
+            });
+        }
+    }
+    Some(rows)
+}
+
+/// Applies a decoded scroll patch to a retained grid and returns the ordinary
+/// patch a receiver without scroll support would have needed. The grid is
+/// untouched when validation fails.
+#[cfg(test)]
+pub(crate) fn apply(
+    cells: &mut [CellData],
+    width: u16,
+    height: u16,
+    scroll_patch: ScrollPatch,
+) -> Result<PaneSurfacePatch, String> {
+    let ScrollPatch { scrolls, mut patch } = apply_compact(cells, width, height, scroll_patch)?;
     // Each scrolled row is emitted once with its final cells, so the expanded patch keeps
     // only the parts of other rows outside every region. Receivers require disjoint rows.
     let mut rows = Vec::with_capacity(patch.rows.len());
@@ -537,7 +598,10 @@ mod tests {
             .iter_mut()
             .enumerate()
         {
-            cell.symbol = text.chars().nth(x).map_or(" ".into(), String::from);
+            cell.symbol = text
+                .chars()
+                .nth(x)
+                .map_or(" ".into(), crate::protocol::CellSymbol::from);
         }
     }
 
