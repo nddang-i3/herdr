@@ -425,7 +425,16 @@ async fn claude_answer_summary_includes_wrapped_choices_but_not_tool_output() {
         let cells = row(&out, state.hits.panes[0].inner_rect, y);
         if y <= 6 {
             assert!(cells.iter().all(|c| c.bg == GREY), "row {y}");
-            assert_eq!(cells[5].fg, if y == 1 { 0x0278bbff } else { TEXT });
+            let expected = match y {
+                1 => 0x02a2a7ab,
+                2 | 3 | 5 => 0x0278bbff,
+                _ => TEXT,
+            };
+            assert_eq!(cells[5].fg, expected);
+            if y == 5 {
+                let choice = cells.iter().find(|c| c.symbol == "R").unwrap();
+                assert_eq!(choice.fg, TEXT);
+            }
         } else {
             assert_eq!(cells, row(&data.frame, Rect::new(0, 0, 48, 11), y));
         }

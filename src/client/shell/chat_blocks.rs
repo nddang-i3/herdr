@@ -11,7 +11,9 @@ use crate::protocol::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Row {
     Plain,
+    Heading,
     Question,
+    InlineChoice(u16),
     Message,
     Padding,
 }
@@ -211,11 +213,13 @@ impl Block {
         let line = |y| self.line(frame, y).unwrap_or_default();
         let mut body = top..top;
         let mut bottom_padding = None;
+        let mut claude_summary = None;
         (top..end).map(move |y| {
             if bottom_padding == Some(y) {
                 return (y, Row::Padding);
             }
             if y >= body.end {
+                claude_summary = None;
                 // Never borrow the only separator between two prompts.
                 let shared = body.end == y && y > top;
                 if let Some(current) = self.body(frame, y, end) {
@@ -245,29 +249,44 @@ impl Block {
                     return (y, Row::Plain);
                 }
             }
-            (
-                y,
-                if y < body.start {
-                    Row::Question
-                } else {
-                    Row::Message
-                },
-            )
+            if y < body.start {
+                if self.agent == Agent::Claude {
+                    claude_summary = Some(Row::Question);
+                    return (y, Row::Heading);
+                }
+                return (y, Row::Question);
+            }
+            if let Some(role) = &mut claude_summary {
+                let cells = line(y);
+                // Each bullet starts a question. The arrow may be on a
+                // continuation line, followed by the choice on the same row.
+                if cells.get(5).is_some_and(|c| c.symbol == "·") {
+                    *role = Row::Question;
+                }
+                if *role == Row::Question {
+                    if let Some(i) = cells.iter().position(|c| c.symbol == "→") {
+                        *role = Row::Message;
+                        return (y, Row::InlineChoice(i as u16 + 1));
+                    }
+                }
+                return (y, *role);
+            }
+            (y, Row::Message)
         })
     }
 
-    fn paint(&self, cells: &mut [CellData], style: Row) {
+    fn paint(&self, cells: &mut [CellData], style: Row, offset: u16) {
         if style == Row::Plain {
             return;
         }
-        for cell in cells {
+        for (index, cell) in cells.iter_mut().enumerate() {
             cell.bg = self.background;
-            cell.fg = if style == Row::Question {
-                self.blue
-            } else if style == Row::Padding && cell.symbol == "─" {
-                self.background
-            } else {
-                self.text
+            cell.fg = match style {
+                Row::Heading => self.muted,
+                Row::Question => self.blue,
+                Row::InlineChoice(at) if index + usize::from(offset) < usize::from(at) => self.blue,
+                Row::Padding if cell.symbol == "─" => self.background,
+                _ => self.text,
             };
             cell.modifier &= !Modifier::BOLD.bits();
         }
@@ -299,7 +318,7 @@ pub(super) fn compose(
             let start =
                 usize::from(area.y + y) * usize::from(frame.width) + usize::from(area.x + left);
             if let Some(line) = frame.cells.get_mut(start..start + usize::from(width)) {
-                block.paint(line, style);
+                block.paint(line, style, 0);
             }
         }
     }
@@ -354,7 +373,7 @@ impl Previous {
             if old != style {
                 return false;
             }
-            block.paint(&mut span.cells, style);
+            block.paint(&mut span.cells, style, span.x - x);
             true
         });
         for (y, (old, style)) in (block.area.y..).zip(self.rows) {
@@ -363,7 +382,7 @@ impl Previous {
                     continue;
                 };
                 let mut cells = line.to_vec();
-                block.paint(&mut cells, style);
+                block.paint(&mut cells, style, 0);
                 patch.push(PaneSurfacePatchRow { x, y, cells });
             }
         }
