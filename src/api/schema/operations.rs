@@ -199,6 +199,7 @@ mod tests {
             "pane.release_agent",
             "pane.close",
             "popup.close",
+            "preview.open",
             "plugin.unlink",
             "plugin.disable",
             "plugin.action.invoke",

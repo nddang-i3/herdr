@@ -3814,6 +3814,18 @@
             }
           ]
         },
+        "PreviewOpenParams": {
+          "properties": {
+            "path": {
+              "description": "Absolute path to an image or video on the server.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        },
         "ProductAnnouncementDismissParams": {
           "properties": {
             "id": {
@@ -6305,6 +6317,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/PluginPaneCloseParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "preview.open",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PreviewOpenParams"
             }
           },
           "required": [
