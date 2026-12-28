@@ -367,7 +367,7 @@ impl App {
         let screen = pane.detection_text();
         let osc_title = pane.agent_osc_title();
         let osc_progress = pane.agent_osc_progress();
-        let explain = crate::detect::manifest::explain_with_input(
+        let mut explain = crate::detect::manifest::explain_with_input(
             agent,
             crate::detect::manifest::DetectionInput {
                 screen: &screen,
@@ -375,6 +375,17 @@ impl App {
                 osc_progress: &osc_progress,
             },
         );
+        if agent == crate::detect::Agent::Antigravity {
+            let agy_session_id = terminal
+                .persisted_agent_session
+                .as_ref()
+                .filter(|session| {
+                    session.agent == "agy"
+                        && session.session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
+                })
+                .map(|session| session.session_ref.value.as_str());
+            crate::detect::agy_transcript::refine_agy_explain(&mut explain, agy_session_id, None);
+        }
         let value = crate::detect::manifest::explain_to_json_value(&explain);
 
         encode_success(id, ResponseResult::AgentExplain { explain: value })

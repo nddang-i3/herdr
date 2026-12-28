@@ -259,8 +259,17 @@ impl TerminalRuntime {
         } else {
             DetectionAuthority::Process
         };
+        let agy_session_id = terminal
+            .persisted_agent_session
+            .as_ref()
+            .filter(|session| {
+                session.agent == "agy"
+                    && session.session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
+            })
+            .map(|session| session.session_ref.value.clone());
         self.0
             .set_self_reported_agent_active(terminal.self_reported_agent_active());
+        self.0.set_agy_session_id(agy_session_id);
         self.0.set_detection_authority(authority);
     }
 

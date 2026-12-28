@@ -36,7 +36,7 @@ mod xtgettcap;
 
 use self::agent_detection::{
     codex_prompt_ready, decide_detection_screen_read, decide_screen_detection_publish,
-    detection_update_for_publish_with_osc, mark_detection_content_changed,
+    detection_update_for_publish_with_context, mark_detection_content_changed,
     observe_detection_content_change, DetectionPublishDecision, DetectionScreenReadDecision,
     DetectionScreenReadInput, DetectionTextCache, PendingIdleConfirmation,
     ScreenDetectionPublishInput, AGENT_PENDING_IDLE_RECHECK, AGENT_STARTUP_GRACE_WINDOW,
@@ -979,6 +979,7 @@ fn spawn_basic_detection_task(
     detection_content_seq: Arc<AtomicU64>,
     detection_authority: Arc<AtomicU8>,
     self_reported_agent_active: Arc<AtomicBool>,
+    agy_session_id: Arc<Mutex<Option<String>>>,
     state_events: mpsc::Sender<AppEvent>,
 ) -> (
     tokio::task::AbortHandle,
@@ -1012,6 +1013,7 @@ fn spawn_basic_detection_task(
         let mut last_codex_prompt_ready = false;
         let mut last_self_reported_shell_check = None;
         let mut agent_job = AgentJobTracker::default();
+        let mut agy_transcript_cache = crate::detect::agy_transcript::AgyTranscriptCache::default();
 
         loop {
             let sleep_duration = if pending_idle.active() {
@@ -1237,12 +1239,19 @@ fn spawn_basic_detection_task(
             last_screen_scan_detection_content_seq = current_detection_content_seq;
             let osc_title = terminal.agent_osc_title();
             let osc_progress = terminal.agent_osc_progress();
-            let screen_detection = detection_update_for_publish_with_osc(
+            let current_agy_session_id = if agent == Some(Agent::Antigravity) {
+                agy_session_id.lock().ok().and_then(|guard| guard.clone())
+            } else {
+                None
+            };
+            let screen_detection = detection_update_for_publish_with_context(
                 agent,
                 content,
                 &osc_title,
                 &osc_progress,
                 process_exited,
+                current_agy_session_id.as_deref(),
+                Some(&mut agy_transcript_cache),
             );
             publish_codex_prompt_observation(
                 &state_events,
@@ -1572,6 +1581,7 @@ pub struct PaneRuntime {
     detection_content_seq: Arc<AtomicU64>,
     detection_authority: Arc<AtomicU8>,
     self_reported_agent_active: Arc<AtomicBool>,
+    agy_session_id: Arc<Mutex<Option<String>>>,
     detect_reset_notify: Arc<Notify>,
     pending_release: Arc<Mutex<Option<PendingAgentRelease>>>,
     preserve_processes_on_drop: bool,
@@ -2719,6 +2729,7 @@ impl PaneRuntime {
         };
         let detection_authority = Arc::new(AtomicU8::new(authority as u8));
         let self_reported_agent_active = Arc::new(AtomicBool::new(program_status.is_some()));
+        let agy_session_id = Arc::new(Mutex::new(None));
         let (detect_handle, detect_reset_notify, pending_release) = spawn_basic_detection_task(
             pane_id,
             child_pid.clone(),
@@ -2727,6 +2738,7 @@ impl PaneRuntime {
             detection_content_seq.clone(),
             detection_authority.clone(),
             self_reported_agent_active.clone(),
+            agy_session_id.clone(),
             events,
         );
 
@@ -2746,6 +2758,7 @@ impl PaneRuntime {
             detection_content_seq,
             detection_authority,
             self_reported_agent_active,
+            agy_session_id,
             detect_reset_notify,
             pending_release,
             preserve_processes_on_drop: true,
@@ -2806,6 +2819,7 @@ impl PaneRuntime {
         let detection_content_seq = Arc::new(AtomicU64::new(0));
         let detection_authority = Arc::new(AtomicU8::new(DetectionAuthority::Process as u8));
         let self_reported_agent_active = Arc::new(AtomicBool::new(false));
+        let agy_session_id = Arc::new(Mutex::new(None));
         {
             let child_pid = child_pid.clone();
             let child_wait_completed = child_wait_completed.clone();
@@ -2933,6 +2947,7 @@ impl PaneRuntime {
             let detection_content_seq = detection_content_seq.clone();
             let detection_authority_for_task = detection_authority.clone();
             let self_reported_agent_active_for_task = self_reported_agent_active.clone();
+            let agy_session_id_for_task = agy_session_id.clone();
             let render_notify = render_notify.clone();
             let render_dirty = render_dirty.clone();
             let detect_reset_notify = Arc::new(Notify::new());
@@ -2966,6 +2981,8 @@ impl PaneRuntime {
                 let mut last_codex_prompt_ready = false;
                 let mut last_self_reported_shell_check = None;
                 let mut agent_job = AgentJobTracker::default();
+                let mut agy_transcript_cache =
+                    crate::detect::agy_transcript::AgyTranscriptCache::default();
 
                 tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -3272,12 +3289,22 @@ impl PaneRuntime {
                     last_screen_scan_detection_content_seq = current_detection_content_seq;
                     let osc_title = terminal.agent_osc_title();
                     let osc_progress = terminal.agent_osc_progress();
-                    let screen_detection = detection_update_for_publish_with_osc(
+                    let current_agy_session_id = if agent == Some(Agent::Antigravity) {
+                        agy_session_id_for_task
+                            .lock()
+                            .ok()
+                            .and_then(|guard| guard.clone())
+                    } else {
+                        None
+                    };
+                    let screen_detection = detection_update_for_publish_with_context(
                         agent,
                         content,
                         &osc_title,
                         &osc_progress,
                         process_exited,
+                        current_agy_session_id.as_deref(),
+                        Some(&mut agy_transcript_cache),
                     );
                     publish_codex_prompt_observation(
                         &state_events,
@@ -3373,6 +3400,7 @@ impl PaneRuntime {
             detection_content_seq,
             detection_authority,
             self_reported_agent_active,
+            agy_session_id,
             detect_reset_notify,
             pending_release,
             preserve_processes_on_drop: false,
@@ -3403,6 +3431,23 @@ impl PaneRuntime {
     pub(crate) fn set_self_reported_agent_active(&self, active: bool) {
         self.self_reported_agent_active
             .store(active, Ordering::Release);
+    }
+
+    pub(crate) fn set_agy_session_id(&self, session_id: Option<String>) {
+        let changed = match self.agy_session_id.lock() {
+            Ok(mut guard) => {
+                if *guard == session_id {
+                    false
+                } else {
+                    *guard = session_id;
+                    true
+                }
+            }
+            Err(_) => false,
+        };
+        if changed {
+            self.detect_reset_notify.notify_one();
+        }
     }
 
     pub(crate) fn set_detection_authority(&self, authority: DetectionAuthority) {
@@ -4026,6 +4071,7 @@ impl PaneRuntime {
             self.detection_content_seq.clone(),
             self.detection_authority.clone(),
             self.self_reported_agent_active.clone(),
+            self.agy_session_id.clone(),
             events,
         );
         self.detect_handle = Some(handle);
@@ -4174,6 +4220,7 @@ impl PaneRuntime {
                 detection_content_seq: Arc::new(AtomicU64::new(0)),
                 detection_authority: Arc::new(AtomicU8::new(DetectionAuthority::Process as u8)),
                 self_reported_agent_active: Arc::new(AtomicBool::new(false)),
+                agy_session_id: Arc::new(Mutex::new(None)),
                 detect_reset_notify: Arc::new(Notify::new()),
                 pending_release: Arc::new(Mutex::new(None)),
                 preserve_processes_on_drop: true,
@@ -5509,6 +5556,7 @@ mod tests {
         let compression = TerminalCompressionTask::spawn(pane_id, terminal.clone());
         let runtime = PaneRuntime {
             self_reported_agent_active: Arc::new(AtomicBool::new(false)),
+            agy_session_id: Arc::new(Mutex::new(None)),
             cwd_process_exited: Arc::new(AtomicBool::new(false)),
             persistence_cwd: Mutex::new(None),
             pane_id,
@@ -5549,6 +5597,7 @@ mod tests {
         let compression = TerminalCompressionTask::spawn(pane_id, terminal.clone());
         let runtime = PaneRuntime {
             self_reported_agent_active: Arc::new(AtomicBool::new(false)),
+            agy_session_id: Arc::new(Mutex::new(None)),
             cwd_process_exited: Arc::new(AtomicBool::new(false)),
             persistence_cwd: Mutex::new(None),
             pane_id,

@@ -3,6 +3,7 @@
 //! Each pane's live bottom-of-buffer text is read periodically and matched
 //! against known agent output patterns to determine state.
 
+pub mod agy_transcript;
 pub mod manifest;
 pub mod manifest_update;
 
@@ -315,6 +316,19 @@ pub fn detect_agent_with_osc(
     osc_title: &str,
     osc_progress: &str,
 ) -> AgentDetection {
+    detect_agent_with_context(agent, screen_content, osc_title, osc_progress, None, None)
+}
+
+/// Detect state using screen content, OSC signals, and optional runtime session context
+/// (such as Antigravity's conversation ID to exclude daemon-only background tasks).
+pub fn detect_agent_with_context(
+    agent: Option<Agent>,
+    screen_content: &str,
+    osc_title: &str,
+    osc_progress: &str,
+    agy_session_id: Option<&str>,
+    agy_transcript_cache: Option<&mut agy_transcript::AgyTranscriptCache>,
+) -> AgentDetection {
     let Some(agent) = agent else {
         return AgentDetection {
             state: AgentState::Unknown,
@@ -324,14 +338,23 @@ pub fn detect_agent_with_osc(
             visible_working: false,
         };
     };
-    manifest::detect_with_osc(
+    let (mut detection, matched_rule_id) = manifest::detect_with_osc_and_rule(
         agent,
         manifest::DetectionInput {
             screen: screen_content,
             osc_title,
             osc_progress,
         },
-    )
+    );
+    if agent == Agent::Antigravity {
+        agy_transcript::refine_agy_detection(
+            &mut detection,
+            matched_rule_id.as_deref(),
+            agy_session_id,
+            agy_transcript_cache,
+        );
+    }
+    detection
 }
 
 pub(crate) fn full_lifecycle_hook_authority(source: &str, agent_label: &str) -> bool {

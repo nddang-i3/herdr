@@ -339,12 +339,33 @@ pub(super) fn detection_update_for_publish(
     detection_update_for_publish_with_osc(agent, content, "", "", process_exited)
 }
 
+#[allow(dead_code)] // shim for tests; detection_update_for_publish_with_context is the real path
 pub(super) fn detection_update_for_publish_with_osc(
     agent: Option<Agent>,
     content: &str,
     osc_title: &str,
     osc_progress: &str,
     process_exited: bool,
+) -> Option<crate::detect::AgentDetection> {
+    detection_update_for_publish_with_context(
+        agent,
+        content,
+        osc_title,
+        osc_progress,
+        process_exited,
+        None,
+        None,
+    )
+}
+
+pub(super) fn detection_update_for_publish_with_context(
+    agent: Option<Agent>,
+    content: &str,
+    osc_title: &str,
+    osc_progress: &str,
+    process_exited: bool,
+    agy_session_id: Option<&str>,
+    agy_transcript_cache: Option<&mut crate::detect::agy_transcript::AgyTranscriptCache>,
 ) -> Option<crate::detect::AgentDetection> {
     if process_exited {
         return Some(crate::detect::AgentDetection {
@@ -356,7 +377,14 @@ pub(super) fn detection_update_for_publish_with_osc(
         });
     }
 
-    let detection = crate::detect::detect_agent_with_osc(agent, content, osc_title, osc_progress);
+    let detection = crate::detect::detect_agent_with_context(
+        agent,
+        content,
+        osc_title,
+        osc_progress,
+        agy_session_id,
+        agy_transcript_cache,
+    );
     (!detection.skip_state_update).then_some(detection)
 }
 

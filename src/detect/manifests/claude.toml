@@ -1,7 +1,7 @@
 id = "claude"
-version = "2026.10.11.1"
+version = "2026.12.28.1"
 min_engine_version = 2
-updated_at = "2026-10-11T00:00:00Z"
+updated_at = "2026-12-28T00:00:00Z"
 aliases = ["claude-code"]
 
 [[rules]]
@@ -48,6 +48,22 @@ not = [
   { contains = ["do you want to allow this connection?"] },
   { contains = ["tab to amend"] },
   { contains = ["ctrl+e to explain"] },
+]
+
+[[rules]]
+id = "background_shells_working"
+state = "working"
+priority = 965
+region = "bottom_non_empty_lines(8)"
+visible_working = true
+# Claude Code's footer below the prompt box bottom border shows "· N shell(s) · ↓ to manage"
+# while run_in_background Bash commands are active (Claude auto-wakes on completion).
+# Anchor after the final horizontal rule so prompt input or scrollback cannot match.
+regex = ['(?ms)^\s*─{3,}[ \t]*\r?\n[^─]*(?:^|[\n·])[ \t]*[1-9]\d*[ \t]+shells?(?:[ \t]+|\r?\n[ \t]*)·(?:[ \t]+|\r?\n[ \t]*)↓(?:[ \t]+|\r?\n[ \t]*)to(?:[ \t]+|\r?\n[ \t]*)manage\b[^─]*\z']
+not = [
+  { contains = ["esc to cancel"] },
+  { contains = ["enter to confirm"] },
+  { contains = ["enter to select"] },
 ]
 
 [[rules]]

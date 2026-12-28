@@ -366,10 +366,22 @@ pub fn detect(agent: Agent, screen_content: &str) -> AgentDetection {
 }
 
 pub fn detect_with_osc(agent: Agent, input: DetectionInput<'_>) -> AgentDetection {
+    detect_with_osc_and_rule(agent, input).0
+}
+
+pub(crate) fn detect_with_osc_and_rule(
+    agent: Agent,
+    input: DetectionInput<'_>,
+) -> (AgentDetection, Option<String>) {
     let Some(loaded) = load_manifest(agent) else {
-        return fallback_explain(Some(agent), None, false).into_detection();
+        return (
+            fallback_explain(Some(agent), None, false).into_detection(),
+            None,
+        );
     };
-    evaluate_loaded_manifest(agent, input, loaded, false).into_detection()
+    let explain = evaluate_loaded_manifest(agent, input, loaded, false);
+    let matched_rule_id = explain.matched_rule.as_ref().map(|rule| rule.id.clone());
+    (explain.into_detection(), matched_rule_id)
 }
 
 pub fn explain(agent: Agent, screen_content: &str) -> DetectionExplain {
