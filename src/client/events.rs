@@ -18,6 +18,7 @@ pub(super) enum ClientLoopEvent {
         endpoint_id: endpoint::ClientEndpointId,
         generation: u64,
         message: Box<ServerMessage>,
+        surface_scrolls: Vec<crate::protocol::surface_scroll::SurfaceScroll>,
     },
     ServerDisconnected {
         endpoint_id: endpoint::ClientEndpointId,

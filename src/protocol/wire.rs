@@ -705,6 +705,7 @@ pub struct CellSymbol(CellSymbolRepr);
 impl Eq for CellSymbol {}
 
 #[derive(Clone)]
+#[allow(clippy::box_collection)] // Box<String> keeps CellSymbolRepr at 16 bytes (pointer-sized spill).
 enum CellSymbolRepr {
     Inline {
         len: u8,
