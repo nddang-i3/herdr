@@ -147,6 +147,9 @@ impl ClientShellConfig {
             spaces: config.ui.sidebar.spaces.clone(),
             agents: config.ui.sidebar.agents.clone(),
             harness_logos: std::env::var("HERDR_HARNESS_LOGOS").as_deref() == Ok("1"),
+            chat_block_bg: std::env::var("HERDR_CHAT_BLOCK_BG")
+                .ok()
+                .and_then(|value| value.parse().ok()),
             agent_panel_sort: config.ui.agent_panel_sort,
             status_indicators: config.ui.status_indicators,
             sound_enabled: config.ui.sound.enabled,

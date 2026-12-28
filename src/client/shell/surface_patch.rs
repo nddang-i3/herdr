@@ -209,12 +209,24 @@ impl ClientShellState {
             self.layout(cols, rows).pane_surface
         });
         let composed_patch = if let Some(area) = fast_path_area {
+            let blocks = chat_blocks::before_patch(
+                &self.config,
+                self.snapshot.as_deref(),
+                &current.frame,
+                &patch.panes,
+                &scrolls,
+            );
             let applied = self
                 .pane_surface
                 .as_mut()
                 .is_some_and(|surface| apply_patch_to_surface(surface, &scrolls, &patch));
             if !applied {
                 return ClientPaneSurfacePatchOutcome::Rejected;
+            }
+            if let Some(surface) = self.pane_surface.as_ref() {
+                for block in blocks {
+                    block.update(&surface.frame, &mut patch.rows);
+                }
             }
             for updated in &patch.panes {
                 let Some(hit) = self
