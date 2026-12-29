@@ -340,6 +340,21 @@ fn clipboard_image_paste_bridge_triggers_on_configured_key_and_empty_paste() {
 }
 
 #[cfg(unix)]
+#[test]
+fn pasteable_clipboard_text_cannot_escape_a_bracketed_paste() {
+    assert_eq!(
+        pasteable_clipboard_text("a\x1b[201~\x03rm\u{9b}\x7f\tb").as_deref(),
+        Some("a[201~rm\tb")
+    );
+    assert_eq!(
+        pasteable_clipboard_text("one\r\ntwo\rthree\nhéllo 日本").as_deref(),
+        Some("one\ntwo\nthree\nhéllo 日本")
+    );
+    assert_eq!(pasteable_clipboard_text(""), None);
+    assert_eq!(pasteable_clipboard_text("\x1b"), None);
+}
+
+#[cfg(unix)]
 struct TempImageFile {
     path: std::path::PathBuf,
 }
