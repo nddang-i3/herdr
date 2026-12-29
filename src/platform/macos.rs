@@ -655,7 +655,9 @@ pub fn write_clipboard(bytes: &[u8]) -> bool {
 pub fn read_clipboard_text() -> Option<String> {
     const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
 
+    // Without a UTF-8 locale, `pbpaste` writes Mac Roman and turns other text into `?`.
     let mut child = Command::new("pbpaste")
+        .env("LC_ALL", "en_US.UTF-8")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

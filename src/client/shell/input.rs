@@ -1118,6 +1118,53 @@ impl ClientShellState {
             .map(crate::protocol::ClientClipboardImageTarget::Pane)
     }
 
+    /// Whether the remote paste key may paste local clipboard text into the
+    /// focused pane. A Herdr binding on the same key wins. Full-screen programs
+    /// that are not agents, such as Vim, keep the key for themselves. Popups do
+    /// not report their screen mode, so they keep it too.
+    #[cfg(unix)]
+    pub(crate) fn accepts_remote_text_paste(&self, trigger: &[RawInputEvent]) -> bool {
+        let keybinds = &self.config.keybinds;
+        if trigger.iter().any(|event| {
+            matches!(event, RawInputEvent::Key(key)
+                if keybinds.matches_prefix(key)
+                    || crate::input::resolve_direct_binding(&keybinds.keybinds, key).is_some())
+        }) {
+            return false;
+        }
+        let Some(crate::protocol::ClientClipboardImageTarget::Pane(pane_id)) =
+            self.clipboard_image_target()
+        else {
+            return false;
+        };
+        let is_agent = self.snapshot.as_deref().is_some_and(|snapshot| {
+            snapshot
+                .agents
+                .iter()
+                .any(|agent| agent.pane_id == pane_id && agent.agent.is_some())
+        });
+        is_agent
+            || self
+                .pane_surface
+                .as_ref()
+                .and_then(|surface| surface.panes.iter().find(|pane| pane.pane_id == pane_id))
+                .is_some_and(|pane| !pane.alternate_screen_active)
+    }
+
+    /// Herdr turned this key press into a paste, so its repeats and release must
+    /// not reach the pane as the raw key.
+    #[cfg(unix)]
+    pub(crate) fn consume_remote_paste_key(&mut self, trigger: &[RawInputEvent]) {
+        for event in trigger {
+            if let RawInputEvent::Key(key) = event {
+                self.input_leases.insert_consumed(
+                    crate::input::InputLeaseKey::new(LOCAL_INPUT_SOURCE, key),
+                    crate::input::ConsumedInputLease::SuppressRepeats,
+                );
+            }
+        }
+    }
+
     /// The tracked press for a release. A press that arrived as text ("A") is
     /// reported released as its key ("a", shifted alternate "A"), possibly after
     /// Shift was let go, so the shifted alternate and the letter's other case

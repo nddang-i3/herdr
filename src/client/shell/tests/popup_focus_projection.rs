@@ -30,6 +30,84 @@ fn clipboard_image_targets_the_focused_pane_or_active_popup() {
     assert_eq!(state.clipboard_image_target(), None);
 }
 
+#[cfg(unix)]
+#[test]
+fn remote_text_paste_leaves_the_key_to_full_screen_programs_that_are_not_agents() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let mut projected = snapshot();
+    projected.agents.clear();
+    state.set_snapshot(Box::new(projected.clone()));
+    assert!(!state.accepts_remote_text_paste(&[]), "screen mode unknown");
+
+    state.set_pane_surface(surface());
+    assert!(state.accepts_remote_text_paste(&[]), "shell prompt");
+
+    state.pane_surface.as_mut().unwrap().panes[0].alternate_screen_active = true;
+    assert!(!state.accepts_remote_text_paste(&[]), "vim");
+
+    projected.agents = vec![crate::protocol::ClientShellAgent {
+        pane_id: "pane_1".into(),
+        workspace_id: "ws_1".into(),
+        tab_id: "tab_1".into(),
+        name: None,
+        display_agent: None,
+        agent: Some("claude".into()),
+        title: None,
+        terminal_title: None,
+        terminal_title_stripped: None,
+        agent_status: crate::api::schema::AgentStatus::Idle,
+        state_change_seq: 1,
+        state_labels: Vec::new(),
+        tokens: Vec::new(),
+        focused: true,
+    }];
+    state.snapshot = Some(Box::new(projected));
+    assert!(state.accepts_remote_text_paste(&[]), "full-screen agent");
+
+    state.mode = ClientShellMode::Prefix;
+    assert!(!state.accepts_remote_text_paste(&[]));
+    state.mode = ClientShellMode::Terminal;
+    state.set_pane_surface(surface_with_popup());
+    assert!(!state.accepts_remote_text_paste(&[]), "popup");
+}
+
+#[cfg(unix)]
+#[test]
+fn herdr_bindings_win_over_remote_text_paste() {
+    let ctrl_v = crate::raw_input::parse_framed_input(&[0x16]);
+    for (config, accepted) in [
+        ("", true),
+        ("[keys]\nprefix = \"ctrl+v\"\n", false),
+        ("[keys]\nnew_tab = \"ctrl+v\"\n", false),
+    ] {
+        let config: Config = toml::from_str(config).unwrap();
+        let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+        state.set_snapshot(Box::new(snapshot()));
+        state.set_pane_surface(surface());
+        assert_eq!(state.accepts_remote_text_paste(&ctrl_v), accepted);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn held_remote_paste_key_does_not_reach_the_pane() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+    let key = crate::raw_input::parse_framed_input;
+
+    state.consume_remote_paste_key(&key(b"\x1b[118;5:1u"));
+    for held in [&b"\x1b[118;5:2u"[..], b"\x1b[118;5:2u", b"\x1b[118;5:3u"] {
+        assert!(state.handle_raw_events(key(held)).requests.is_empty());
+    }
+
+    // The next press is an ordinary key again.
+    assert!(!state
+        .handle_raw_events(key(b"\x1b[118;5:1u"))
+        .requests
+        .is_empty());
+}
+
 #[test]
 fn modal_paste_target_requires_a_focused_editable_client_field() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));

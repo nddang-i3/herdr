@@ -88,6 +88,20 @@ pub(super) fn should_bridge_clipboard_image_paste(
     )
 }
 
+/// Clipboard text read by Herdr skips the host terminal's own paste filtering,
+/// so drop control characters that could end a bracketed paste early or act as
+/// keystrokes. Newlines and tabs are kept.
+#[cfg(unix)]
+pub(super) fn pasteable_clipboard_text(text: &str) -> Option<String> {
+    let text: String = text
+        .replace("\r\n", "\n")
+        .chars()
+        .map(|ch| if ch == '\r' { '\n' } else { ch })
+        .filter(|ch| matches!(ch, '\n' | '\t') || !ch.is_control())
+        .collect();
+    (!text.is_empty()).then_some(text)
+}
+
 #[cfg(windows)]
 pub(super) fn should_bridge_clipboard_image_events(
     events: &[ClientInputEvent],
