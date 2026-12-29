@@ -249,7 +249,7 @@ impl App {
     }
 
     pub(crate) fn handle_review_pane_state_update(&mut self, update: &PaneStateUpdate) {
-        // Agents clear their reported status between screens, for example after a
+        // Reviewers clear their reported status between screens, for example after a
         // trust prompt, and keep running. `PaneDied` reports a real exit.
         let agent_exited = update.agent_released && !update.program_status_cleared;
         if let Some(pending) = self.pending_review_reports.get(&update.pane_id) {
@@ -430,7 +430,9 @@ impl App {
             }
         }
 
-        if agent_exited {
+        // An author's cleared status may mean it quit back to its shell, so drop its
+        // queue rather than prompt whichever agent starts there next.
+        if update.agent_released {
             if let Some(public_pane_id) = self.public_pane_id(update.ws_idx, update.pane_id) {
                 self.deferred_review_deliveries
                     .retain(|item| item.parent_pane_id != public_pane_id);
@@ -1765,10 +1767,11 @@ mod tests {
             ReviewDeliveryKind::Finished
         );
 
-        // The author clearing its own status must not drop what is queued for it.
+        // An author that clears its status may have quit, so the next agent in its
+        // pane must not receive this message.
         report(&mut app, parent_pane, Some(AgentState::Blocked));
         report(&mut app, parent_pane, None);
-        assert_eq!(app.deferred_review_deliveries.len(), 1);
+        assert!(app.deferred_review_deliveries.is_empty());
 
         std::fs::remove_dir_all(dir).unwrap();
     }
