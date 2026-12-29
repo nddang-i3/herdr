@@ -249,12 +249,15 @@ impl App {
     }
 
     pub(crate) fn handle_review_pane_state_update(&mut self, update: &PaneStateUpdate) {
+        // Reviewers clear their reported status between screens, for example after a
+        // trust prompt, and keep running. `PaneDied` reports a real exit.
+        let agent_exited = update.agent_released && !update.program_status_cleared;
         if let Some(pending) = self.pending_review_reports.get(&update.pane_id) {
             let review_id = pending.review_id.clone();
             let notified_blocked = pending.notified_blocked;
             let notified_idle_without_report = pending.notified_idle_without_report;
 
-            if update.state == AgentState::Idle || update.agent_released {
+            if update.state == AgentState::Idle || agent_exited {
                 let report_state = inspect_report_file(&pending.report_path);
                 if report_state == ReportFileState::HasText {
                     let pending = self
@@ -277,7 +280,7 @@ impl App {
                         Some(&pending.report_path),
                     );
                     let close_reviewer_pane =
-                        (!update.agent_released && !pending.keep_open).then_some(update.pane_id);
+                        (!agent_exited && !pending.keep_open).then_some(update.pane_id);
                     self.deliver_or_queue_review_notification(
                         pending.review_id,
                         ReviewDeliveryKind::Finished,
@@ -286,7 +289,7 @@ impl App {
                         0,
                         close_reviewer_pane,
                     );
-                } else if update.agent_released {
+                } else if agent_exited {
                     let pending = self
                         .pending_review_reports
                         .remove(&update.pane_id)
@@ -427,6 +430,8 @@ impl App {
             }
         }
 
+        // An author's cleared status may mean it quit back to its shell, so drop its
+        // queue rather than prompt whichever agent starts there next.
         if update.agent_released {
             if let Some(public_pane_id) = self.public_pane_id(update.ws_idx, update.pane_id) {
                 self.deferred_review_deliveries
@@ -631,7 +636,7 @@ impl App {
     ) -> bool {
         if kind.is_terminal() {
             self.deferred_review_deliveries
-                .retain(|item| !(item.review_id == review_id && !item.kind.is_terminal()));
+                .retain(|item| item.review_id != review_id || item.kind.is_terminal());
         }
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&parent_pane_id) else {
             return false;
@@ -1158,14 +1163,13 @@ fn review_launch(
             argv.push("--dangerously-bypass-hook-trust".into());
         }
         Agent::Claude => {
+            // Bypassed permissions already allow writing the report. Passing its
+            // directory with `--add-dir` makes Claude ask to trust it every time.
             argv.push("--dangerously-skip-permissions".into());
             argv.extend([
                 "--settings".into(),
                 "{\"skipDangerousModePermissionPrompt\":true}".into(),
             ]);
-            if let Some(dir) = report_dir {
-                argv.extend(["--add-dir".into(), dir.into()]);
-            }
         }
         Agent::Antigravity => {
             argv.push("--dangerously-skip-permissions".into());
@@ -1192,9 +1196,7 @@ fn review_launch(
     if kind == Agent::Antigravity {
         argv.push(format!("--prompt-interactive={prompt}"));
     } else {
-        // Terminate option parsing before the positional prompt so variadic flags
-        // like Claude's `--add-dir <directories...>` never swallow the prompt when
-        // `--model` and `--effort` are omitted.
+        // Terminate option parsing so no flag can swallow the positional prompt.
         argv.push("--".into());
         argv.push(prompt);
     }
@@ -1249,6 +1251,7 @@ mod tests {
             agent_name_changed: false,
             agent_released,
             agent_release_status: None,
+            program_status_cleared: false,
             suppress_completion: false,
         }
     }
@@ -1353,8 +1356,6 @@ mod tests {
                 "--dangerously-skip-permissions",
                 "--settings",
                 "{\"skipDangerousModePermissionPrompt\":true}",
-                "--add-dir",
-                "/tmp/herdr-reviews-501",
                 "--model=chosen-model",
                 "--effort=high",
                 "--",
@@ -1362,7 +1363,7 @@ mod tests {
             ]
         );
 
-        // When model and effort are omitted, `--` still separates `--add-dir` from the prompt.
+        // When model and effort are omitted, `--` still separates the flags from the prompt.
         let mut bare_claude = params.clone();
         bare_claude.model = None;
         bare_claude.effort = None;
@@ -1370,7 +1371,7 @@ mod tests {
             review_launch(Agent::Claude, &bare_claude, "review-1", report_path).unwrap();
         assert_eq!(
             claude_default[claude_default.len() - 3..claude_default.len() - 1],
-            ["/tmp/herdr-reviews-501", "--"]
+            ["{\"skipDangerousModePermissionPrompt\":true}", "--"]
         );
 
         let (_, _, agy) =
@@ -1700,6 +1701,125 @@ mod tests {
             ),
             "[review-3] exited without report (agy / neon high · commit abc1234 · pane w1:p5)"
         );
+    }
+
+    #[tokio::test]
+    async fn clearing_reported_status_does_not_end_a_review() {
+        use crate::detect::ProgramStatus;
+
+        let dir = unique_temp_dir("status-clear");
+        let mut next_seq = 1;
+        let (id, path) = allocate_review_report(&dir, &mut next_seq).unwrap();
+        let (mut app, parent_pane, parent_public_id, parent_tid, _parent_rx) =
+            test_app_with_parent_runtime();
+        app.state.terminals.get_mut(&parent_tid).unwrap().state = AgentState::Working;
+        let reviewer = app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+        app.state.ensure_test_terminals();
+        app.pending_review_reports.insert(
+            reviewer,
+            PendingReviewReport {
+                review_id: id,
+                parent_pane_id: parent_public_id,
+                reviewer_pane_id: "w1:p2".into(),
+                harness_label: "claude".into(),
+                requested_model: None,
+                requested_effort: None,
+                target_summary: "uncommitted changes".into(),
+                report_path: path.clone(),
+                keep_open: false,
+                notified_blocked: false,
+                notified_idle_without_report: false,
+            },
+        );
+        let report = |app: &mut App, pane_id, state: Option<AgentState>| {
+            app.handle_internal_event(AppEvent::ProgramStatusChanged {
+                pane_id,
+                status: state.map(|state| ProgramStatus {
+                    state,
+                    agent: Some(Agent::Claude),
+                }),
+                observed_at: std::time::Instant::now(),
+            });
+        };
+
+        // Claude Code clears its status when a trust prompt is accepted.
+        report(&mut app, reviewer, Some(AgentState::Blocked));
+        assert_eq!(app.deferred_review_deliveries.len(), 1);
+        report(&mut app, reviewer, None);
+        assert!(app.pending_review_reports.contains_key(&reviewer));
+        assert!(path.exists());
+        assert!(app.deferred_review_deliveries.is_empty());
+        report(&mut app, reviewer, Some(AgentState::Idle));
+        report(&mut app, reviewer, Some(AgentState::Working));
+        assert!(app.deferred_review_deliveries.is_empty());
+
+        std::fs::write(&path, "No findings.\n").unwrap();
+        report(&mut app, reviewer, Some(AgentState::Idle));
+        assert!(!app.pending_review_reports.contains_key(&reviewer));
+        assert_eq!(app.deferred_review_deliveries.len(), 1);
+        assert_eq!(
+            app.deferred_review_deliveries[0].kind,
+            ReviewDeliveryKind::Finished
+        );
+
+        // An author that clears its status may have quit, so the next agent in its
+        // pane must not receive this message.
+        report(&mut app, parent_pane, Some(AgentState::Blocked));
+        report(&mut app, parent_pane, None);
+        assert!(app.deferred_review_deliveries.is_empty());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reviewer_exit_after_clearing_status_is_still_reported() {
+        let dir = unique_temp_dir("clear-then-exit");
+        let mut next_seq = 1;
+        let (id, path) = allocate_review_report(&dir, &mut next_seq).unwrap();
+        let (mut app, _parent_pane, parent_public_id, parent_tid, _parent_rx) =
+            test_app_with_parent_runtime();
+        app.state.terminals.get_mut(&parent_tid).unwrap().state = AgentState::Working;
+        let reviewer = app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+        app.state.ensure_test_terminals();
+        app.pending_review_reports.insert(
+            reviewer,
+            PendingReviewReport {
+                review_id: id,
+                parent_pane_id: parent_public_id,
+                reviewer_pane_id: "w1:p2".into(),
+                harness_label: "claude".into(),
+                requested_model: None,
+                requested_effort: None,
+                target_summary: "uncommitted changes".into(),
+                report_path: path.clone(),
+                keep_open: false,
+                notified_blocked: false,
+                notified_idle_without_report: false,
+            },
+        );
+        for status in [Some(AgentState::Working), None] {
+            app.handle_internal_event(AppEvent::ProgramStatusChanged {
+                pane_id: reviewer,
+                status: status.map(|state| crate::detect::ProgramStatus {
+                    state,
+                    agent: Some(Agent::Claude),
+                }),
+                observed_at: std::time::Instant::now(),
+            });
+        }
+        assert!(app.deferred_review_deliveries.is_empty());
+
+        app.handle_internal_event(AppEvent::PaneDied {
+            pane_id: reviewer,
+            exit_reason: crate::platform::ChildExitReason::Exited,
+        });
+        assert_eq!(app.deferred_review_deliveries.len(), 1);
+        assert_eq!(
+            app.deferred_review_deliveries[0].kind,
+            ReviewDeliveryKind::ExitedWithoutReport
+        );
+        assert!(!path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
