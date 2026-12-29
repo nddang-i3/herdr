@@ -1072,19 +1072,23 @@ impl App {
                 self.evict_stale_impl_deliveries(&impl_id, ImplDeliveryKind::Blocked);
                 if update.state == AgentState::Working {
                     self.evict_stale_impl_deliveries(&impl_id, ImplDeliveryKind::IdleWithoutUpdate);
+                    self.evict_stale_impl_deliveries(&impl_id, ImplDeliveryKind::NeedsDecision);
                 }
             }
         }
 
         if update.agent_released {
-            if let Some(public_pane_id) = self.public_pane_id(update.ws_idx, update.pane_id) {
-                self.deferred_impl_deliveries
-                    .retain(|item| item.parent_pane_id != public_pane_id);
-            }
+            let target_pane = update.pane_id;
+            let live = std::mem::take(&mut self.deferred_impl_deliveries);
+            self.deferred_impl_deliveries = live
+                .into_iter()
+                .filter(|item| {
+                    self.parse_pane_id(&item.parent_pane_id)
+                        .is_none_or(|(_, pane)| pane != target_pane)
+                })
+                .collect();
         } else if update.state == AgentState::Idle {
-            if let Some(public_pane_id) = self.public_pane_id(update.ws_idx, update.pane_id) {
-                self.flush_deferred_impl_deliveries(&public_pane_id);
-            }
+            self.flush_deferred_impl_deliveries_for_pane(update.ws_idx, update.pane_id);
         }
     }
 
@@ -1289,17 +1293,35 @@ impl App {
     }
 
     pub(crate) fn flush_deferred_impl_deliveries(&mut self, parent_pane_id: &str) {
-        if !self
-            .deferred_impl_deliveries
-            .iter()
-            .any(|item| item.parent_pane_id == parent_pane_id)
-        {
-            return;
-        }
         let Some((ws_idx, pane_id)) = self.parse_pane_id(parent_pane_id) else {
             self.deferred_impl_deliveries
                 .retain(|item| item.parent_pane_id != parent_pane_id);
             return;
+        };
+        self.flush_deferred_impl_deliveries_for_pane(ws_idx, pane_id);
+    }
+
+    fn flush_deferred_impl_deliveries_for_pane(
+        &mut self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+    ) {
+        let has_matching = self.deferred_impl_deliveries.iter().any(|item| {
+            self.parse_pane_id(&item.parent_pane_id)
+                .is_some_and(|(_, resolved)| resolved == pane_id)
+        });
+        if !has_matching {
+            return;
+        }
+        let drop_matching = |app: &mut Self| {
+            let live = std::mem::take(&mut app.deferred_impl_deliveries);
+            app.deferred_impl_deliveries = live
+                .into_iter()
+                .filter(|item| {
+                    app.parse_pane_id(&item.parent_pane_id)
+                        .is_none_or(|(_, resolved)| resolved != pane_id)
+                })
+                .collect();
         };
         let Some(terminal_id) = self
             .state
@@ -1308,13 +1330,11 @@ impl App {
             .and_then(|ws| ws.terminal_id(pane_id))
             .cloned()
         else {
-            self.deferred_impl_deliveries
-                .retain(|item| item.parent_pane_id != parent_pane_id);
+            drop_matching(self);
             return;
         };
         let Some(terminal) = self.state.terminals.get(&terminal_id) else {
-            self.deferred_impl_deliveries
-                .retain(|item| item.parent_pane_id != parent_pane_id);
+            drop_matching(self);
             return;
         };
         if matches!(terminal.state, AgentState::Blocked | AgentState::Working)
@@ -1323,13 +1343,11 @@ impl App {
             return;
         }
         let Some(expected_agent) = terminal.effective_known_agent() else {
-            self.deferred_impl_deliveries
-                .retain(|item| item.parent_pane_id != parent_pane_id);
+            drop_matching(self);
             return;
         };
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
-            self.deferred_impl_deliveries
-                .retain(|item| item.parent_pane_id != parent_pane_id);
+            drop_matching(self);
             return;
         };
         if !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
@@ -1339,7 +1357,10 @@ impl App {
         let mut ready = Vec::new();
         let mut remaining = Vec::new();
         for item in std::mem::take(&mut self.deferred_impl_deliveries) {
-            if item.parent_pane_id == parent_pane_id {
+            if self
+                .parse_pane_id(&item.parent_pane_id)
+                .is_some_and(|(_, resolved)| resolved == pane_id)
+            {
                 ready.push(item);
             } else {
                 remaining.push(item);
@@ -1354,6 +1375,9 @@ impl App {
             .map(|item| item.message.as_str())
             .collect::<Vec<_>>()
             .join(" ; ");
+        let current_public_id = self
+            .public_pane_id(ws_idx, pane_id)
+            .unwrap_or_else(|| ready[0].parent_pane_id.clone());
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
             return;
         };
@@ -1374,12 +1398,12 @@ impl App {
                     }
                 }
                 if requeued {
-                    self.schedule_impl_delivery_retry(parent_pane_id.to_owned());
+                    self.schedule_impl_delivery_retry(current_public_id);
                 }
             }
             Err(err) => {
                 tracing::warn!(
-                    parent_pane_id = %parent_pane_id,
+                    parent_pane_id = %current_public_id,
                     err = %err.into_message(),
                     "failed to deliver queued implementer notifications"
                 );
@@ -3310,6 +3334,185 @@ mod tests {
 
         rollback_impl_worktree(&r1.source_repo_root, &r1.worktree_path, &r1.branch);
         cleanup_allocated_files(&r1.allocated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn worktree_create_honors_pending_impl_reservation_and_needs_decision_evicts_on_working()
+    {
+        let dir = unique_temp_dir("wt-race-and-evict");
+        let repo = dir.join("repo");
+        let wt_root = dir.join("worktrees");
+        init_test_repo(&repo);
+
+        let (mut app, parent_pane, parent_public_id, parent_tid, mut parent_rx) =
+            test_app_with_parent_runtime();
+        app.state.worktree_directory = wt_root.clone();
+        let workspace_id = app.public_workspace_id(0);
+
+        // 1. Implementer launch reserves branch & checkout; concurrent worktree.create is rejected.
+        let (tx_impl, _rx_impl) = std::sync::mpsc::channel();
+        let impl_req = Request {
+            id: "r_impl".into(),
+            method: crate::api::schema::Method::AgentHandoffImplement(
+                AgentHandoffImplementParams {
+                    parent_pane_id: Some(parent_public_id.clone()),
+                    workspace_id: workspace_id.clone(),
+                    repo_root: repo.to_string_lossy().into_owned(),
+                    kind: "codex".into(),
+                    plan: "# Plan".into(),
+                    branch: Some("feat/race-branch".into()),
+                    base: Some("HEAD".into()),
+                    model: None,
+                    effort: None,
+                    env: None,
+                },
+            ),
+        };
+        assert!(app.handle_deferred_implement_api_request(impl_req, tx_impl));
+
+        let (tx_wt, rx_wt) = std::sync::mpsc::channel();
+        let wt_req = Request {
+            id: "r_wt".into(),
+            method: crate::api::schema::Method::WorktreeCreate(
+                crate::api::schema::WorktreeCreateParams {
+                    cwd: Some(repo.to_string_lossy().into_owned()),
+                    branch: Some("feat/race-branch".into()),
+                    base: Some("HEAD".into()),
+                    ..Default::default()
+                },
+            ),
+        };
+        assert!(app.handle_deferred_worktree_api_request(wt_req, tx_wt, false));
+        let wt_resp = rx_wt.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(
+            wt_resp.contains("\"code\":\"worktree_operation_in_progress\""),
+            "{wt_resp}"
+        );
+
+        let ev = tokio::time::timeout(Duration::from_secs(5), app.event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let AppEvent::ImplWorktreeReady(ready) = ev else {
+            panic!("expected ImplWorktreeReady");
+        };
+        assert!(ready.result.is_ok(), "{:?}", ready.result);
+        assert!(ready.worktree_path.join("README.md").is_file());
+        rollback_impl_worktree(&ready.source_repo_root, &ready.worktree_path, &ready.branch);
+        cleanup_allocated_files(&ready.allocated);
+
+        // 2. Queued NeedsDecision is evicted when implementer returns to Working.
+        let mut next_seq = 1;
+        let files = allocate_impl_files(&dir, &mut next_seq, "# Plan").unwrap();
+        app.state.terminals.get_mut(&parent_tid).unwrap().state = AgentState::Working;
+        let tab = app.state.workspaces[0].test_add_tab(Some("Impl · evict"));
+        app.state.ensure_test_terminals();
+        let impl_pane = app.state.workspaces[0].tabs[tab].root_pane;
+        let impl_pub = app.public_pane_id(0, impl_pane).unwrap();
+        app.pending_implementations.insert(
+            impl_pane,
+            make_pending(&files.impl_id, Some(parent_public_id), &impl_pub, &files),
+        );
+
+        std::fs::write(&files.question_path, "Option A or B?").unwrap();
+        app.handle_impl_pane_state_update(&make_update(
+            impl_pane,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        assert_eq!(app.deferred_impl_deliveries.len(), 1);
+        assert_eq!(
+            app.deferred_impl_deliveries[0].kind,
+            ImplDeliveryKind::NeedsDecision
+        );
+
+        // Implementer resumes Working -> stale NeedsDecision is evicted.
+        app.handle_impl_pane_state_update(&make_update(
+            impl_pane,
+            AgentState::Idle,
+            AgentState::Working,
+            false,
+        ));
+        assert!(app.deferred_impl_deliveries.is_empty());
+
+        // Parent becomes Idle -> nothing stale delivered.
+        app.state.terminals.get_mut(&parent_tid).unwrap().state = AgentState::Idle;
+        app.handle_impl_pane_state_update(&make_update(
+            parent_pane,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        assert!(parent_rx.try_recv().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn flush_delivers_queued_callback_after_launcher_pane_moves_workspaces() {
+        let dir = unique_temp_dir("moved-parent");
+        let mut next_seq = 1;
+        let files = allocate_impl_files(&dir, &mut next_seq, "# Plan").unwrap();
+        let (mut app, parent_pane, old_parent_pub, parent_tid, mut parent_rx) =
+            test_app_with_parent_runtime();
+        app.state.terminals.get_mut(&parent_tid).unwrap().state = AgentState::Working;
+
+        let impl_tab = app.state.workspaces[0].test_add_tab(Some("Impl · move"));
+        app.state.ensure_test_terminals();
+        let impl_pane = app.state.workspaces[0].tabs[impl_tab].root_pane;
+        let impl_pub = app.public_pane_id(0, impl_pane).unwrap();
+        app.pending_implementations.insert(
+            impl_pane,
+            make_pending(
+                &files.impl_id,
+                Some(old_parent_pub.clone()),
+                &impl_pub,
+                &files,
+            ),
+        );
+
+        // Move the launcher pane to a brand-new workspace while Working (changes its public ID).
+        let move_resp = app.handle_pane_move(
+            "move_1".into(),
+            crate::api::schema::PaneMoveParams {
+                pane_id: old_parent_pub.clone(),
+                destination: crate::api::schema::PaneMoveDestination::NewWorkspace {
+                    label: Some("moved".into()),
+                    tab_label: None,
+                },
+                focus: false,
+            },
+        );
+        assert!(move_resp.contains("\"type\":\"pane_move\""), "{move_resp}");
+        let (new_ws_idx, moved_pane) = app.parse_pane_id(&old_parent_pub).unwrap();
+        assert_eq!(moved_pane, parent_pane);
+        assert_ne!(new_ws_idx, 0);
+        let new_parent_pub = app.public_pane_id(new_ws_idx, parent_pane).unwrap();
+        assert_ne!(new_parent_pub, old_parent_pub);
+
+        // Implementer finishes while moved launcher is still Working -> queued under old_parent_pub.
+        std::fs::write(&files.report_path, "## Summary\nDone after move.").unwrap();
+        app.handle_impl_pane_state_update(&make_update(
+            impl_pane,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        assert_eq!(app.deferred_impl_deliveries.len(), 1);
+
+        // Moved launcher becomes Idle in new_ws_idx -> callback flushes via resolved PaneId!
+        app.state.terminals.get_mut(&parent_tid).unwrap().state = AgentState::Idle;
+        let mut parent_idle =
+            make_update(parent_pane, AgentState::Working, AgentState::Idle, false);
+        parent_idle.ws_idx = new_ws_idx;
+        app.handle_impl_pane_state_update(&parent_idle);
+
+        let delivered = recv_submitted(&mut parent_rx).await;
+        assert!(delivered.contains("[impl-1] finished"), "{delivered}");
+        assert!(app.deferred_impl_deliveries.is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

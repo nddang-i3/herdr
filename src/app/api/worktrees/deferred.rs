@@ -150,6 +150,10 @@ impl App {
             || self
                 .pending_api_worktree_remove_paths
                 .contains_key(&checkout_key)
+            || self.pending_impl_worktree_paths.contains(&checkout_key)
+            || self
+                .pending_impl_branches
+                .contains(&(source.repo_key.clone(), branch.clone()))
         {
             Self::send_api_response(
                 respond_to,
