@@ -1400,6 +1400,7 @@ impl AppState {
                 Vec::new()
             }
             AppEvent::WorktreeRuntimeRestoreFailed { .. }
+            | AppEvent::ReviewReportChecked { .. }
             | AppEvent::RetryReviewDelivery { .. }
             | AppEvent::RetryImplDelivery { .. }
             | AppEvent::ImplWorktreeReady(..)

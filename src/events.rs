@@ -83,7 +83,13 @@ pub enum AppEvent {
     },
     /// A worktree-removal runtime could not be restored normally.
     WorktreeRuntimeRestoreFailed { pane_id: PaneId, operation_id: u64 },
-    /// Retry queued review completion notifications after a full parent input queue.
+    /// A background scan of a previously idle reviewer's file finished.
+    ReviewReportChecked {
+        pane_id: PaneId,
+        task: tokio::task::Id,
+        has_text: bool,
+    },
+    /// Recheck author readiness or retry a rejected submission.
     RetryReviewDelivery { parent_pane_id: String },
     /// Retry queued implementer notifications after a full parent input queue.
     RetryImplDelivery { parent_pane_id: String },

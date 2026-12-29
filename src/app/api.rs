@@ -117,6 +117,15 @@ impl App {
             return Vec::new();
         }
 
+        if let AppEvent::ReviewReportChecked {
+            pane_id,
+            task,
+            has_text,
+        } = ev
+        {
+            self.handle_review_report_check(pane_id, task, has_text);
+            return Vec::new();
+        }
         if let AppEvent::RetryReviewDelivery { parent_pane_id } = ev {
             self.handle_review_delivery_retry(&parent_pane_id);
             return Vec::new();

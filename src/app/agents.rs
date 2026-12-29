@@ -436,17 +436,19 @@ pub(super) fn runtime_hosts_agent(
     if runtime.child_pid().is_none() {
         return true;
     }
-    live_runtime_agent(runtime) == Some(expected)
+    live_runtime_agent(runtime).is_some_and(|(agent, _)| agent == expected)
 }
 
-fn live_runtime_agent(runtime: &crate::terminal::TerminalRuntime) -> Option<crate::detect::Agent> {
+pub(super) fn live_runtime_agent(
+    runtime: &crate::terminal::TerminalRuntime,
+) -> Option<(crate::detect::Agent, u32)> {
     let job = crate::detect::foreground_job(runtime.child_pid()?)?;
-    crate::detect::identify_agent_in_job(&job)
-        .map(|(agent, _)| agent)
+    crate::detect::identify_agent_process_in_job(&job)
+        .map(|(agent, _, pid)| (agent, pid))
         .or_else(|| {
-            job.processes
-                .iter()
-                .find_map(|process| crate::platform::process_agent_hint(process.pid))
+            job.processes.iter().find_map(|process| {
+                crate::platform::process_agent_hint(process.pid).map(|agent| (agent, process.pid))
+            })
         })
 }
 
