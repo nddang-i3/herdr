@@ -38,6 +38,20 @@ fn parent_process(_terminal: &TerminalState, runtime: &TerminalRuntime) -> Optio
     super::super::agents::live_runtime_agent(runtime)
 }
 
+fn confirmed_review_prompt(
+    detection: crate::detect::AgentDetection,
+    previous: u64,
+    current: u64,
+) -> bool {
+    previous == current
+        && current.is_multiple_of(2)
+        && detection.state == AgentState::Idle
+        && detection.visible_idle
+        && !detection.skip_state_update
+        && !detection.visible_blocker
+        && !detection.visible_working
+}
+
 #[derive(Debug, Clone)]
 struct IdleReportCheck {
     task: tokio::task::Id,
@@ -551,7 +565,7 @@ impl App {
             }
         } else if update.state == AgentState::Idle {
             if let Some(public_pane_id) = self.public_pane_id(update.ws_idx, update.pane_id) {
-                self.flush_deferred_review_deliveries(&public_pane_id);
+                self.flush_deferred_review_deliveries(&public_pane_id, None);
             }
         }
     }
@@ -609,9 +623,13 @@ impl App {
             .collect();
     }
 
-    pub(crate) fn handle_review_delivery_retry(&mut self, parent_pane_id: &str) {
+    pub(crate) fn handle_review_delivery_retry(
+        &mut self,
+        parent_pane_id: &str,
+        agy_revision: Option<u64>,
+    ) {
         self.pending_review_retry_parents.remove(parent_pane_id);
-        self.flush_deferred_review_deliveries(parent_pane_id);
+        self.flush_deferred_review_deliveries(parent_pane_id, agy_revision);
     }
 
     fn evict_stale_review_deliveries(&mut self, review_id: &str, kind: ReviewDeliveryKind) {
@@ -619,7 +637,12 @@ impl App {
             .retain(|item| !(item.review_id == review_id && item.kind == kind));
     }
 
-    fn schedule_review_delivery_retry(&mut self, parent_pane_id: String, delay: Duration) {
+    fn schedule_review_delivery_retry(
+        &mut self,
+        parent_pane_id: String,
+        delay: Duration,
+        agy_revision: Option<u64>,
+    ) {
         if !self
             .pending_review_retry_parents
             .insert(parent_pane_id.clone())
@@ -634,7 +657,10 @@ impl App {
         handle.spawn(async move {
             tokio::time::sleep(delay).await;
             let _ = event_tx
-                .send(AppEvent::RetryReviewDelivery { parent_pane_id })
+                .send(AppEvent::RetryReviewDelivery {
+                    parent_pane_id,
+                    agy_revision,
+                })
                 .await;
         });
     }
@@ -796,10 +822,10 @@ impl App {
             retries: 0,
             close_reviewer_pane,
         });
-        self.flush_deferred_review_deliveries(&id);
+        self.flush_deferred_review_deliveries(&id, None);
     }
 
-    fn flush_deferred_review_deliveries(&mut self, id: &str) {
+    fn flush_deferred_review_deliveries(&mut self, id: &str, agy_revision: Option<u64>) {
         if !self
             .deferred_review_deliveries
             .iter()
@@ -844,21 +870,48 @@ impl App {
             return;
         }
 
-        // Busy is not a submission failure. Wait without consuming retries
-        // or repeatedly inspecting a busy pane's foreground processes.
+        // Agy can leave OSC 7501 at Working or Blocked after drawing a
+        // fresh idle prompt. A timer alone never authorizes input. Require
+        // the same quiescent PTY revision across a full readiness interval,
+        // visible idle evidence, and the usual live process/session checks.
+        let runtime = self
+            .state
+            .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws, pane);
+        let candidate = if agent == Some(Agent::Antigravity)
+            && matches!(terminal.state, AgentState::Working | AgentState::Blocked)
+            && terminal.hook_authority.is_none()
+            && !terminal.managed_agent_launch_pending()
+        {
+            runtime
+                .map(TerminalRuntime::content_seq)
+                .filter(|seq| seq.is_multiple_of(2))
+        } else {
+            None
+        };
         let target = agent
-            .filter(|_| {
-                terminal.state == AgentState::Idle && !terminal.managed_agent_launch_pending()
-            })
+            .filter(|_| !terminal.managed_agent_launch_pending())
             .and_then(|expected| {
-                let runtime =
-                    self.state
-                        .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws, pane)?;
+                let runtime = runtime?;
+                if terminal.state != AgentState::Idle {
+                    let revision = candidate.filter(|_| candidate == agy_revision)?;
+                    if runtime.synchronized_output_active() {
+                        return None;
+                    }
+                    let detection = crate::detect::detect_agent_with_osc(
+                        Some(expected),
+                        &runtime.detection_text(),
+                        &runtime.agent_osc_title(),
+                        &runtime.agent_osc_progress(),
+                    );
+                    if !confirmed_review_prompt(detection, revision, runtime.content_seq()) {
+                        return None;
+                    }
+                }
                 let (live, pid) = parent_process(terminal, runtime)?;
                 (live == expected).then_some((runtime, live, pid))
             });
         let Some((runtime, live, pid)) = target else {
-            self.schedule_review_delivery_retry(id.to_owned(), REVIEW_RECHECK_DELAY);
+            self.schedule_review_delivery_retry(id.to_owned(), REVIEW_RECHECK_DELAY, candidate);
             return;
         };
         // Missing session evidence is distinct from a confirmed change.
@@ -907,6 +960,7 @@ impl App {
                         self.schedule_review_delivery_retry(
                             id.to_owned(),
                             REVIEW_DELIVERY_RETRY_DELAY,
+                            None,
                         );
                         return;
                     }
@@ -918,7 +972,7 @@ impl App {
             .iter()
             .any(|item| item.parent.pane_id == id)
         {
-            self.schedule_review_delivery_retry(id.to_owned(), REVIEW_RECHECK_DELAY);
+            self.schedule_review_delivery_retry(id.to_owned(), REVIEW_RECHECK_DELAY, None);
         }
     }
 }
@@ -2173,9 +2227,21 @@ mod tests {
             close_reviewer_pane: None,
         });
         // Scheduling multiple retries for the same parent coalesces to a single timer.
-        app.schedule_review_delivery_retry(parent_public_id.clone(), REVIEW_DELIVERY_RETRY_DELAY);
-        app.schedule_review_delivery_retry(parent_public_id.clone(), REVIEW_DELIVERY_RETRY_DELAY);
-        app.schedule_review_delivery_retry(parent_public_id.clone(), REVIEW_DELIVERY_RETRY_DELAY);
+        app.schedule_review_delivery_retry(
+            parent_public_id.clone(),
+            REVIEW_DELIVERY_RETRY_DELAY,
+            None,
+        );
+        app.schedule_review_delivery_retry(
+            parent_public_id.clone(),
+            REVIEW_DELIVERY_RETRY_DELAY,
+            None,
+        );
+        app.schedule_review_delivery_retry(
+            parent_public_id.clone(),
+            REVIEW_DELIVERY_RETRY_DELAY,
+            None,
+        );
         assert_eq!(app.pending_review_retry_parents.len(), 1);
 
         let event = tokio::time::timeout(Duration::from_secs(2), app.event_rx.recv())
@@ -2370,6 +2436,49 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn review_prompt_requires_an_explicit_idle_signal_and_an_unchanged_pty() {
+        use crate::detect::AgentDetection;
+        let idle = AgentDetection {
+            state: AgentState::Idle,
+            visible_idle: true,
+            visible_working: false,
+            visible_blocker: false,
+            skip_state_update: false,
+        };
+        assert!(confirmed_review_prompt(idle, 2, 2));
+        assert!(!confirmed_review_prompt(idle, 2, 4));
+        assert!(!confirmed_review_prompt(idle, 3, 3));
+        for uncertain in [
+            AgentDetection {
+                visible_idle: false,
+                ..idle
+            },
+            AgentDetection {
+                skip_state_update: true,
+                ..idle
+            },
+            AgentDetection {
+                visible_blocker: true,
+                ..idle
+            },
+            AgentDetection {
+                visible_working: true,
+                ..idle
+            },
+            AgentDetection {
+                state: AgentState::Blocked,
+                ..idle
+            },
+            AgentDetection {
+                state: AgentState::Working,
+                ..idle
+            },
+        ] {
+            assert!(!confirmed_review_prompt(uncertain, 2, 2));
+        }
     }
 
     fn callback_fixture(app: &mut App, parent: &str) -> (crate::layout::PaneId, PathBuf) {
