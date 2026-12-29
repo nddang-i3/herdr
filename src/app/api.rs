@@ -125,6 +125,10 @@ impl App {
             self.handle_impl_delivery_retry(&parent_pane_id);
             return Vec::new();
         }
+        if let AppEvent::ImplWorktreeReady(ready) = ev {
+            self.finish_agent_handoff_implement(*ready);
+            return Vec::new();
+        }
         if let AppEvent::CloseCompletedReviewerTab { pane_id } = ev {
             self.close_completed_reviewer_tab(pane_id);
             return Vec::new();
@@ -1168,8 +1172,12 @@ impl App {
             Method::AgentHandoffReview(params) => {
                 return self.handle_agent_handoff_review(request.id, params);
             }
-            Method::AgentHandoffImplement(params) => {
-                return self.handle_agent_handoff_implement(request.id, params);
+            Method::AgentHandoffImplement(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "invalid_request",
+                    "agent.handoff_implement is handled asynchronously by the app runtime",
+                );
             }
             Method::AgentHandoffImplementReply(params) => {
                 return self.handle_agent_handoff_implement_reply(request.id, params);

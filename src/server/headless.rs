@@ -3088,6 +3088,15 @@ impl HeadlessServer {
         }
         if matches!(
             &msg.request.method,
+            api::schema::Method::AgentHandoffImplement(_)
+        ) {
+            let deferred_changed = self
+                .app
+                .handle_deferred_implement_api_request(msg.request, msg.respond_to);
+            return changed | deferred_changed;
+        }
+        if matches!(
+            &msg.request.method,
             api::schema::Method::WorktreeCreate(_)
                 | api::schema::Method::WorktreeRemove(_)
                 | api::schema::Method::WorktreeList(_)

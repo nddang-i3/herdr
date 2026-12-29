@@ -3,9 +3,11 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
+
 use crate::api::schema::{
     AgentHandoffImplementCloseParams, AgentHandoffImplementParams,
-    AgentHandoffImplementReplyParams, ResponseResult,
+    AgentHandoffImplementReplyParams, Request, ResponseResult,
 };
 use crate::app::actions::PaneStateUpdate;
 use crate::app::App;
@@ -31,13 +33,51 @@ pub(crate) struct PendingImplementation {
     pub(crate) requested_effort: Option<String>,
     pub(crate) worktree_path: PathBuf,
     pub(crate) branch: String,
+    pub(crate) plan_path: PathBuf,
     pub(crate) question_path: PathBuf,
     pub(crate) report_path: PathBuf,
     pub(crate) reply_round: u64,
-    pub(crate) notified_question: bool,
     pub(crate) notified_finished: bool,
     pub(crate) notified_blocked: bool,
     pub(crate) notified_idle_without_update: bool,
+    pub(crate) last_notified_question_hash: Option<[u8; 32]>,
+    pub(crate) last_notified_report_hash: Option<[u8; 32]>,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct HandoffImplementationState {
+    pub pane_raw_id: u32,
+    pub impl_id: String,
+    pub parent_pane_id: Option<String>,
+    pub impl_pane_id: String,
+    pub harness_label: String,
+    pub requested_model: Option<String>,
+    pub requested_effort: Option<String>,
+    pub worktree_path: PathBuf,
+    pub branch: String,
+    pub plan_path: PathBuf,
+    pub question_path: PathBuf,
+    pub report_path: PathBuf,
+    pub reply_round: u64,
+    pub notified_finished: bool,
+    pub notified_blocked: bool,
+    pub notified_idle_without_update: bool,
+    pub last_notified_question_hash: Option<[u8; 32]>,
+    pub last_notified_report_hash: Option<[u8; 32]>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ImplWorktreeReadyEvent {
+    pub(crate) request_id: String,
+    pub(crate) params: AgentHandoffImplementParams,
+    pub(crate) kind: Agent,
+    pub(crate) source_repo_root: PathBuf,
+    pub(crate) worktree_path: PathBuf,
+    pub(crate) branch: String,
+    pub(crate) allocated: AllocatedImplFiles,
+    pub(crate) result: Result<(), String>,
+    pub(crate) respond_to: std::sync::mpsc::Sender<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +111,7 @@ impl ImplDeliveryKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotFileState {
     Empty,
-    HasText,
+    HasText([u8; 32]),
     Inconclusive,
 }
 
@@ -84,51 +124,69 @@ pub(crate) struct PendingImplDelivery {
     pub(crate) retries: u8,
 }
 
-struct AllocatedImplFiles {
-    impl_id: String,
-    plan_path: PathBuf,
-    question_path: PathBuf,
-    report_path: PathBuf,
+#[derive(Debug, Clone)]
+pub(crate) struct AllocatedImplFiles {
+    pub(crate) impl_id: String,
+    pub(crate) plan_path: PathBuf,
+    pub(crate) question_path: PathBuf,
+    pub(crate) report_path: PathBuf,
 }
 
 impl App {
-    pub(super) fn handle_agent_handoff_implement(
+    pub(crate) fn handle_deferred_implement_api_request(
         &mut self,
-        id: String,
-        params: AgentHandoffImplementParams,
-    ) -> String {
+        request: Request,
+        respond_to: std::sync::mpsc::Sender<String>,
+    ) -> bool {
+        let crate::api::schema::Method::AgentHandoffImplement(params) = request.method else {
+            return false;
+        };
+        let id = request.id;
+
         let kind = match crate::api::implement::harness(&params.kind) {
             Ok(kind) => kind,
-            Err(message) => return encode_error(id, "implement_unavailable", message),
+            Err(message) => {
+                let _ = respond_to.send(encode_error(id, "implement_unavailable", message));
+                return true;
+            }
         };
         let repo_dir = PathBuf::from(&params.repo_root);
         if !repo_dir.is_absolute() || !repo_dir.is_dir() {
-            return encode_error(
+            let _ = respond_to.send(encode_error(
                 id,
                 "invalid_implement_repo",
                 "repo_root must be an absolute path to an existing Git repository on the server",
-            );
+            ));
+            return true;
         }
         let Some(info) = crate::workspace::git_worktree_info(&repo_dir).filter(|i| !i.is_bare)
         else {
-            return encode_error(
+            let _ = respond_to.send(encode_error(
                 id,
                 "invalid_implement_repo",
                 "repo_root must point to a non-bare Git repository or worktree",
-            );
+            ));
+            return true;
         };
         let Some(space) = crate::workspace::git_space_metadata(&repo_dir) else {
-            return encode_error(
+            let _ = respond_to.send(encode_error(
                 id,
                 "invalid_implement_repo",
                 "could not resolve Git repository metadata for repo_root",
-            );
+            ));
+            return true;
         };
-        let Some(ws_idx) = self.parse_workspace_id(&params.workspace_id) else {
-            return encode_error(id, "workspace_not_found", "implement workspace not found");
-        };
+        if self.parse_workspace_id(&params.workspace_id).is_none() {
+            let _ = respond_to.send(encode_error(
+                id,
+                "workspace_not_found",
+                "implement workspace not found",
+            ));
+            return true;
+        }
         if let Err(message) = validate_implement_params(&params) {
-            return encode_error(id, "invalid_implement_packet", message);
+            let _ = respond_to.send(encode_error(id, "invalid_implement_packet", message));
+            return true;
         }
 
         let files_dir = impl_files_dir();
@@ -136,11 +194,12 @@ impl App {
         {
             Ok(allocated) => allocated,
             Err(err) => {
-                return encode_error(
+                let _ = respond_to.send(encode_error(
                     id,
                     "implement_launch_failed",
                     format!("could not allocate implementer handoff files: {err}"),
-                );
+                ));
+                return true;
             }
         };
 
@@ -164,47 +223,91 @@ impl App {
             Ok(path) => path,
             Err(message) => {
                 cleanup_allocated_files(&allocated);
-                return encode_error(id, "implement_worktree_failed", message);
+                let _ = respond_to.send(encode_error(id, "implement_worktree_failed", message));
+                return true;
             }
         };
 
-        if let Some(parent_dir) = worktree_path.parent() {
-            if let Err(err) = std::fs::create_dir_all(parent_dir) {
-                cleanup_allocated_files(&allocated);
-                return encode_error(
-                    id,
-                    "implement_worktree_failed",
-                    format!(
-                        "could not create worktree parent directory {}: {err}",
-                        parent_dir.display()
-                    ),
-                );
-            }
-        }
+        let source_repo_root = info.repo_root;
+        let event_tx = self.event_tx.clone();
+        let ready = ImplWorktreeReadyEvent {
+            request_id: id,
+            params,
+            kind,
+            source_repo_root: source_repo_root.clone(),
+            worktree_path: worktree_path.clone(),
+            branch: branch.clone(),
+            allocated,
+            result: Ok(()),
+            respond_to,
+        };
 
-        let add_cmd = crate::worktree::build_worktree_add_new_branch_command(
-            &info.repo_root,
-            &worktree_path,
-            &branch,
-            &base,
-            false,
+        let spawned = crate::thread_spawn::spawn_named_with(
+            "herdr-impl-worktree-add",
+            ready,
+            move |mut ready| {
+                ready.result = provision_isolated_impl_worktree(
+                    &source_repo_root,
+                    &worktree_path,
+                    &branch,
+                    &base,
+                );
+                let _ = event_tx.blocking_send(AppEvent::ImplWorktreeReady(Box::new(ready)));
+            },
         );
-        if let Err(err) = crate::worktree::run_worktree_command(&add_cmd) {
+        if let Err((ready, err)) = spawned {
+            cleanup_allocated_files(&ready.allocated);
+            let _ = ready.respond_to.send(encode_error(
+                ready.request_id,
+                "implement_launch_failed",
+                format!("could not start worktree creation worker: {err}"),
+            ));
+        }
+        true
+    }
+
+    pub(crate) fn finish_agent_handoff_implement(&mut self, ready: ImplWorktreeReadyEvent) {
+        let ImplWorktreeReadyEvent {
+            request_id: id,
+            params,
+            kind,
+            source_repo_root,
+            worktree_path,
+            branch,
+            allocated,
+            result,
+            respond_to,
+        } = ready;
+
+        if let Err(err) = result {
             cleanup_allocated_files(&allocated);
-            return encode_error(
+            let _ = respond_to.send(encode_error(
                 id,
                 "implement_worktree_failed",
                 format!("could not create isolated implementer worktree on branch {branch}: {err}"),
-            );
+            ));
+            return;
         }
+
+        let Some(ws_idx) = self.parse_workspace_id(&params.workspace_id) else {
+            rollback_impl_worktree(&source_repo_root, &worktree_path, &branch);
+            cleanup_allocated_files(&allocated);
+            let _ = respond_to.send(encode_error(
+                id,
+                "workspace_not_found",
+                "implement workspace not found",
+            ));
+            return;
+        };
 
         let (label, argv) =
             match implement_launch(kind, &params, &allocated, &worktree_path, &branch) {
                 Ok(launch) => launch,
                 Err(message) => {
-                    rollback_impl_worktree(&info.repo_root, &worktree_path, &branch);
+                    rollback_impl_worktree(&source_repo_root, &worktree_path, &branch);
                     cleanup_allocated_files(&allocated);
-                    return encode_error(id, "invalid_implement_packet", message);
+                    let _ = respond_to.send(encode_error(id, "invalid_implement_packet", message));
+                    return;
                 }
             };
 
@@ -215,7 +318,7 @@ impl App {
         let question_str = allocated.question_path.to_string_lossy().into_owned();
         let report_str = allocated.report_path.to_string_lossy().into_owned();
 
-        let result = self.state.workspaces[ws_idx].create_tab_argv_command(
+        let created = self.state.workspaces[ws_idx].create_tab_argv_command(
             rows,
             cols,
             worktree_path.clone(),
@@ -234,14 +337,8 @@ impl App {
             appearance,
         );
 
-        match result {
+        let response = match created {
             Ok((tab_idx, mut terminal, runtime)) => {
-                use crate::api::implement::{
-                    IMPL_BRANCH, IMPL_EFFORT, IMPL_ID, IMPL_MODEL, IMPL_PARENT, IMPL_PLAN,
-                    IMPL_QUESTION, IMPL_REPORT, IMPL_WORKTREE,
-                };
-                use crate::api::review::AGENT_ROLE;
-
                 let trimmed_model = params
                     .model
                     .as_deref()
@@ -260,22 +357,17 @@ impl App {
                     .filter(|(idx, _)| *idx == ws_idx)
                     .and_then(|(idx, pane)| self.public_pane_id(idx, pane));
 
-                terminal.metadata_tokens.patch(
-                    [
-                        (AGENT_ROLE.to_owned(), Some("implementer".into())),
-                        (IMPL_ID.to_owned(), Some(allocated.impl_id.clone())),
-                        (IMPL_PARENT.to_owned(), parent.clone()),
-                        (IMPL_WORKTREE.to_owned(), Some(worktree_str)),
-                        (IMPL_BRANCH.to_owned(), Some(branch.clone())),
-                        (IMPL_PLAN.to_owned(), Some(plan_str)),
-                        (IMPL_QUESTION.to_owned(), Some(question_str)),
-                        (IMPL_REPORT.to_owned(), Some(report_str)),
-                        (IMPL_MODEL.to_owned(), trimmed_model.clone()),
-                        (IMPL_EFFORT.to_owned(), trimmed_effort.clone()),
-                    ]
-                    .into(),
-                    None,
-                    std::time::Instant::now(),
+                patch_implementer_tokens(
+                    &mut terminal,
+                    &allocated.impl_id,
+                    parent.as_deref(),
+                    &worktree_str,
+                    &branch,
+                    &plan_str,
+                    &question_str,
+                    &report_str,
+                    trimmed_model.as_deref(),
+                    trimmed_effort.as_deref(),
                 );
 
                 self.register_api_tab(ws_idx, tab_idx, terminal, runtime, Some(label));
@@ -294,19 +386,21 @@ impl App {
                         requested_effort: trimmed_effort,
                         worktree_path,
                         branch,
+                        plan_path: allocated.plan_path,
                         question_path: allocated.question_path,
                         report_path: allocated.report_path,
                         reply_round: 0,
-                        notified_question: false,
                         notified_finished: false,
                         notified_blocked: false,
                         notified_idle_without_update: false,
+                        last_notified_question_hash: None,
+                        last_notified_report_hash: None,
                     },
                 );
                 self.finish_api_tab_create(id, ws_idx, tab_idx)
             }
             Err(err) => {
-                rollback_impl_worktree(&info.repo_root, &worktree_path, &branch);
+                rollback_impl_worktree(&source_repo_root, &worktree_path, &branch);
                 cleanup_allocated_files(&allocated);
                 encode_error(
                     id,
@@ -314,6 +408,128 @@ impl App {
                     format!("could not launch native implementer {}: {err}", argv[0]),
                 )
             }
+        };
+        let _ = respond_to.send(response);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn capture_handoff_implementations(&self) -> Vec<HandoffImplementationState> {
+        self.pending_implementations
+            .iter()
+            .map(|(pane_id, entry)| HandoffImplementationState {
+                pane_raw_id: pane_id.raw(),
+                impl_id: entry.impl_id.clone(),
+                parent_pane_id: entry.parent_pane_id.clone(),
+                impl_pane_id: entry.impl_pane_id.clone(),
+                harness_label: entry.harness_label.clone(),
+                requested_model: entry.requested_model.clone(),
+                requested_effort: entry.requested_effort.clone(),
+                worktree_path: entry.worktree_path.clone(),
+                branch: entry.branch.clone(),
+                plan_path: entry.plan_path.clone(),
+                question_path: entry.question_path.clone(),
+                report_path: entry.report_path.clone(),
+                reply_round: entry.reply_round,
+                notified_finished: entry.notified_finished,
+                notified_blocked: entry.notified_blocked,
+                notified_idle_without_update: entry.notified_idle_without_update,
+                last_notified_question_hash: entry.last_notified_question_hash,
+                last_notified_report_hash: entry.last_notified_report_hash,
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn restore_handoff_implementations(
+        &mut self,
+        entries: Vec<HandoffImplementationState>,
+    ) {
+        for saved in entries {
+            let restored_pane = self
+                .state
+                .pane_id_aliases
+                .get(&saved.pane_raw_id)
+                .copied()
+                .filter(|pane| self.find_pane(*pane).is_some())
+                .or_else(|| {
+                    self.state
+                        .workspaces
+                        .iter()
+                        .flat_map(|ws| ws.tabs.iter())
+                        .flat_map(|tab| tab.layout.pane_ids())
+                        .find(|pane| pane.raw() == saved.pane_raw_id)
+                })
+                .or_else(|| {
+                    self.parse_pane_id(&saved.impl_pane_id)
+                        .map(|(_, pane)| pane)
+                });
+            let Some(pane_id) = restored_pane else {
+                continue;
+            };
+            let Some((ws_idx, _)) = self.find_pane(pane_id) else {
+                continue;
+            };
+            let impl_pane_id = self
+                .public_pane_id(ws_idx, pane_id)
+                .unwrap_or(saved.impl_pane_id);
+            let worktree_str = saved.worktree_path.to_string_lossy().into_owned();
+            let plan_str = saved.plan_path.to_string_lossy().into_owned();
+            let question_str = saved.question_path.to_string_lossy().into_owned();
+            let report_str = saved.report_path.to_string_lossy().into_owned();
+
+            if let Some(tid) = self
+                .state
+                .workspaces
+                .get(ws_idx)
+                .and_then(|ws| ws.terminal_id(pane_id))
+                .cloned()
+            {
+                if let Some(terminal) = self.state.terminals.get_mut(&tid) {
+                    patch_implementer_tokens(
+                        terminal,
+                        &saved.impl_id,
+                        saved.parent_pane_id.as_deref(),
+                        &worktree_str,
+                        &saved.branch,
+                        &plan_str,
+                        &question_str,
+                        &report_str,
+                        saved.requested_model.as_deref(),
+                        saved.requested_effort.as_deref(),
+                    );
+                }
+            }
+
+            if let Some(seq) = saved
+                .impl_id
+                .strip_prefix("impl-")
+                .and_then(|digits| digits.parse::<u64>().ok())
+            {
+                self.next_impl_seq = self.next_impl_seq.max(seq.saturating_add(1));
+            }
+
+            self.pending_implementations.insert(
+                pane_id,
+                PendingImplementation {
+                    impl_id: saved.impl_id,
+                    parent_pane_id: saved.parent_pane_id,
+                    impl_pane_id,
+                    harness_label: saved.harness_label,
+                    requested_model: saved.requested_model,
+                    requested_effort: saved.requested_effort,
+                    worktree_path: saved.worktree_path,
+                    branch: saved.branch,
+                    plan_path: saved.plan_path,
+                    question_path: saved.question_path,
+                    report_path: saved.report_path,
+                    reply_round: saved.reply_round,
+                    notified_finished: saved.notified_finished,
+                    notified_blocked: saved.notified_blocked,
+                    notified_idle_without_update: saved.notified_idle_without_update,
+                    last_notified_question_hash: saved.last_notified_question_hash,
+                    last_notified_report_hash: saved.last_notified_report_hash,
+                },
+            );
         }
     }
 
@@ -448,10 +664,11 @@ impl App {
                     "failed to archive/clear implementer report file on reply"
                 );
             }
-            entry.notified_question = false;
             entry.notified_finished = false;
             entry.notified_blocked = false;
             entry.notified_idle_without_update = false;
+            entry.last_notified_question_hash = None;
+            entry.last_notified_report_hash = None;
         }
         self.deferred_impl_deliveries
             .retain(|item| item.impl_id != impl_id);
@@ -482,14 +699,21 @@ impl App {
         };
 
         let Some((ws_idx, tab_idx)) = self.find_tab_for_sole_impl_pane(pane_id) else {
-            // Pane already gone or split; still deregister so it never fires stale alerts.
+            if self.find_pane(pane_id).is_some() {
+                // Tab is split; keep tracking intact so reply, callbacks, and retry still work.
+                return encode_error(
+                    id,
+                    "impl_close_failed",
+                    format!("implementer tab for {impl_id} has multiple panes; close the extra pane first"),
+                );
+            }
             self.pending_implementations.remove(&pane_id);
             self.deferred_impl_deliveries
                 .retain(|item| item.impl_id != impl_id);
             return encode_error(
                 id,
-                "impl_close_failed",
-                format!("implementer tab for {impl_id} is no longer a standalone tab"),
+                "impl_not_found",
+                format!("implementer pane for {impl_id} no longer exists"),
             );
         };
         let Some(ws) = self.state.workspaces.get(ws_idx) else {
@@ -502,13 +726,6 @@ impl App {
                 "cannot close the last remaining tab in the workspace",
             );
         }
-
-        // Remove tracking BEFORE closing the tab so shutdown_detached_terminal_runtimes
-        // does not treat this intentional close as an unexpected tab closure.
-        self.pending_implementations.remove(&pane_id);
-        self.deferred_impl_deliveries
-            .retain(|item| item.impl_id != impl_id);
-
         let Some(tab_id) = self.public_tab_id(ws_idx, tab_idx) else {
             return encode_error(
                 id,
@@ -518,12 +735,24 @@ impl App {
         };
         let workspace_id = self.public_workspace_id(ws_idx);
         let terminal_ids = self.state.terminal_ids_for_tab(ws_idx, tab_idx);
+
+        // Remove tracking BEFORE closing the tab so shutdown_detached_terminal_runtimes
+        // does not treat this intentional close as an unexpected tab closure.
+        let removed_entry = self.pending_implementations.remove(&pane_id);
         let Some(ws) = self.state.workspaces.get_mut(ws_idx) else {
+            if let Some(entry) = removed_entry {
+                self.pending_implementations.insert(pane_id, entry);
+            }
             return encode_error(id, "workspace_not_found", "implement workspace not found");
         };
         if !ws.close_tab(tab_idx) {
+            if let Some(entry) = removed_entry {
+                self.pending_implementations.insert(pane_id, entry);
+            }
             return encode_error(id, "impl_close_failed", "could not close implementer tab");
         }
+        self.deferred_impl_deliveries
+            .retain(|item| item.impl_id != impl_id);
         self.state.remove_plugin_pane_records([pane_id]);
         self.state.remove_unattached_terminal_ids(terminal_ids);
         self.shutdown_detached_terminal_runtimes();
@@ -570,14 +799,18 @@ impl App {
     }
 
     pub(crate) fn handle_impl_pane_state_update(&mut self, update: &PaneStateUpdate) {
+        // Implementers clear their reported status between screens (for example after a
+        // trust prompt) and keep running. `PaneDied` reports a real exit.
+        let agent_exited = update.agent_released && !update.program_status_cleared;
         if let Some(pending) = self.pending_implementations.get(&update.pane_id) {
             let impl_id = pending.impl_id.clone();
-            let notified_question = pending.notified_question;
             let notified_finished = pending.notified_finished;
             let notified_blocked = pending.notified_blocked;
             let notified_idle_without_update = pending.notified_idle_without_update;
+            let last_question_hash = pending.last_notified_question_hash;
+            let last_report_hash = pending.last_notified_report_hash;
 
-            if update.agent_released {
+            if agent_exited {
                 let pending = self
                     .pending_implementations
                     .remove(&update.pane_id)
@@ -614,89 +847,89 @@ impl App {
                 }
                 self.evict_stale_impl_deliveries(&impl_id, ImplDeliveryKind::Blocked);
 
-                if question_state == SlotFileState::HasText {
-                    if !notified_question {
-                        let snapshot = {
-                            let entry = self
-                                .pending_implementations
-                                .get_mut(&update.pane_id)
-                                .expect("pending implementation was just checked");
-                            entry.notified_question = true;
-                            entry.notified_idle_without_update = false;
-                            entry.clone()
-                        };
-                        self.evict_stale_impl_deliveries(
-                            &impl_id,
-                            ImplDeliveryKind::IdleWithoutUpdate,
+                let fresh_question = match question_state {
+                    SlotFileState::HasText(hash) if Some(hash) != last_question_hash => Some(hash),
+                    _ => None,
+                };
+                let fresh_report = match report_state {
+                    SlotFileState::HasText(hash) if Some(hash) != last_report_hash => Some(hash),
+                    _ => None,
+                };
+
+                if let Some(hash) = fresh_question {
+                    let snapshot = {
+                        let entry = self
+                            .pending_implementations
+                            .get_mut(&update.pane_id)
+                            .expect("pending implementation was just checked");
+                        entry.last_notified_question_hash = Some(hash);
+                        entry.notified_idle_without_update = false;
+                        entry.clone()
+                    };
+                    self.evict_stale_impl_deliveries(&impl_id, ImplDeliveryKind::IdleWithoutUpdate);
+                    if let Some(parent_pane_id) = snapshot.parent_pane_id.clone() {
+                        let (resolved_model, resolved_effort) = self.resolve_impl_model_and_effort(
+                            update.ws_idx,
+                            update.pane_id,
+                            &snapshot,
                         );
-                        if let Some(parent_pane_id) = snapshot.parent_pane_id.clone() {
-                            let (resolved_model, resolved_effort) = self
-                                .resolve_impl_model_and_effort(
-                                    update.ws_idx,
-                                    update.pane_id,
-                                    &snapshot,
-                                );
-                            let message = format_impl_status_message(
-                                &snapshot,
-                                ImplDeliveryKind::NeedsDecision,
-                                resolved_model.as_deref(),
-                                resolved_effort.as_deref(),
-                                Some(&snapshot.question_path),
-                            );
-                            self.deliver_or_queue_impl_notification(
-                                snapshot.impl_id,
-                                ImplDeliveryKind::NeedsDecision,
-                                parent_pane_id,
-                                message,
-                                0,
-                            );
-                        }
-                    }
-                } else if report_state == SlotFileState::HasText {
-                    if !notified_finished {
-                        let snapshot = {
-                            let entry = self
-                                .pending_implementations
-                                .get_mut(&update.pane_id)
-                                .expect("pending implementation was just checked");
-                            entry.notified_finished = true;
-                            entry.notified_idle_without_update = false;
-                            entry.clone()
-                        };
-                        self.evict_stale_impl_deliveries(
-                            &impl_id,
-                            ImplDeliveryKind::IdleWithoutUpdate,
+                        let message = format_impl_status_message(
+                            &snapshot,
+                            ImplDeliveryKind::NeedsDecision,
+                            resolved_model.as_deref(),
+                            resolved_effort.as_deref(),
+                            Some(&snapshot.question_path),
                         );
-                        if let Some(parent_pane_id) = snapshot.parent_pane_id.clone() {
-                            let (resolved_model, resolved_effort) = self
-                                .resolve_impl_model_and_effort(
-                                    update.ws_idx,
-                                    update.pane_id,
-                                    &snapshot,
-                                );
-                            let message = format_impl_status_message(
-                                &snapshot,
-                                ImplDeliveryKind::Finished,
-                                resolved_model.as_deref(),
-                                resolved_effort.as_deref(),
-                                Some(&snapshot.report_path),
-                            );
-                            self.deliver_or_queue_impl_notification(
-                                snapshot.impl_id,
-                                ImplDeliveryKind::Finished,
-                                parent_pane_id,
-                                message,
-                                0,
-                            );
-                        }
+                        self.deliver_or_queue_impl_notification(
+                            snapshot.impl_id,
+                            ImplDeliveryKind::NeedsDecision,
+                            parent_pane_id,
+                            message,
+                            0,
+                        );
                     }
-                } else {
+                } else if let Some(hash) = fresh_report {
+                    let snapshot = {
+                        let entry = self
+                            .pending_implementations
+                            .get_mut(&update.pane_id)
+                            .expect("pending implementation was just checked");
+                        entry.last_notified_report_hash = Some(hash);
+                        entry.notified_finished = true;
+                        entry.notified_idle_without_update = false;
+                        entry.clone()
+                    };
+                    self.evict_stale_impl_deliveries(&impl_id, ImplDeliveryKind::IdleWithoutUpdate);
+                    if let Some(parent_pane_id) = snapshot.parent_pane_id.clone() {
+                        let (resolved_model, resolved_effort) = self.resolve_impl_model_and_effort(
+                            update.ws_idx,
+                            update.pane_id,
+                            &snapshot,
+                        );
+                        let message = format_impl_status_message(
+                            &snapshot,
+                            ImplDeliveryKind::Finished,
+                            resolved_model.as_deref(),
+                            resolved_effort.as_deref(),
+                            Some(&snapshot.report_path),
+                        );
+                        self.deliver_or_queue_impl_notification(
+                            snapshot.impl_id,
+                            ImplDeliveryKind::Finished,
+                            parent_pane_id,
+                            message,
+                            0,
+                        );
+                    }
+                } else if matches!(question_state, SlotFileState::Empty)
+                    && matches!(report_state, SlotFileState::Empty)
+                {
                     let finished_turn_without_update = matches!(
                         update.previous_state,
                         AgentState::Working | AgentState::Blocked
                     ) && !update.suppress_completion
                         && !notified_idle_without_update
-                        && !notified_question
+                        && last_question_hash.is_none()
                         && !notified_finished;
                     if finished_turn_without_update {
                         let snapshot = {
@@ -1093,12 +1326,110 @@ impl App {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Keeps token patching single-sourced across launch and handoff restore.
+fn patch_implementer_tokens(
+    terminal: &mut crate::terminal::TerminalState,
+    impl_id: &str,
+    parent: Option<&str>,
+    worktree_str: &str,
+    branch: &str,
+    plan_str: &str,
+    question_str: &str,
+    report_str: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) {
+    use crate::api::implement::{
+        IMPL_BRANCH, IMPL_EFFORT, IMPL_ID, IMPL_MODEL, IMPL_PARENT, IMPL_PLAN, IMPL_QUESTION,
+        IMPL_REPORT, IMPL_WORKTREE,
+    };
+    use crate::api::review::AGENT_ROLE;
+
+    terminal.metadata_tokens.patch(
+        [
+            (AGENT_ROLE.to_owned(), Some("implementer".into())),
+            (IMPL_ID.to_owned(), Some(impl_id.to_owned())),
+            (IMPL_PARENT.to_owned(), parent.map(ToOwned::to_owned)),
+            (IMPL_WORKTREE.to_owned(), Some(worktree_str.to_owned())),
+            (IMPL_BRANCH.to_owned(), Some(branch.to_owned())),
+            (IMPL_PLAN.to_owned(), Some(plan_str.to_owned())),
+            (IMPL_QUESTION.to_owned(), Some(question_str.to_owned())),
+            (IMPL_REPORT.to_owned(), Some(report_str.to_owned())),
+            (IMPL_MODEL.to_owned(), model.map(ToOwned::to_owned)),
+            (IMPL_EFFORT.to_owned(), effort.map(ToOwned::to_owned)),
+        ]
+        .into(),
+        None,
+        std::time::Instant::now(),
+    );
+}
+
+fn provision_isolated_impl_worktree(
+    source_repo_root: &Path,
+    worktree_path: &Path,
+    branch: &str,
+    base: &str,
+) -> Result<(), String> {
+    // Reject pre-existing branches before invoking git so rollback on a partial
+    // failure (e.g. a failing post-checkout hook) can never delete a user branch.
+    if crate::worktree::local_branch_exists(source_repo_root, branch, false)? {
+        return Err(format!("a branch named '{branch}' already exists"));
+    }
+    if let Some(parent_dir) = worktree_path.parent() {
+        std::fs::create_dir_all(parent_dir).map_err(|err| {
+            format!(
+                "could not create worktree parent directory {}: {err}",
+                parent_dir.display()
+            )
+        })?;
+    }
+    let add_cmd = crate::worktree::build_worktree_add_new_branch_command(
+        source_repo_root,
+        worktree_path,
+        branch,
+        base,
+        false,
+    );
+    if let Err(err) = crate::worktree::run_worktree_command(&add_cmd) {
+        // Git may have created the branch and checkout before a hook exited non-zero.
+        // Because we confirmed the branch did not exist beforehand, clean up what we created.
+        if worktree_path.exists() {
+            let remove_cmd = crate::worktree::build_worktree_remove_command(
+                source_repo_root,
+                worktree_path,
+                true,
+                false,
+            );
+            let _ = crate::worktree::run_worktree_remove_command_with_recovery(
+                &remove_cmd,
+                source_repo_root,
+                worktree_path,
+                true,
+                false,
+            );
+        }
+        if crate::worktree::local_branch_exists(source_repo_root, branch, false).unwrap_or(false) {
+            let _ = crate::noninteractive_process::command("git")
+                .args([
+                    "-C",
+                    &source_repo_root.display().to_string(),
+                    "branch",
+                    "-D",
+                    branch,
+                ])
+                .output();
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn classify_terminal_exit_files(
     pending: &PendingImplementation,
     closed: bool,
 ) -> (ImplDeliveryKind, Option<&Path>) {
     match inspect_slot_file(&pending.report_path) {
-        SlotFileState::HasText | SlotFileState::Inconclusive => (
+        SlotFileState::HasText(_) | SlotFileState::Inconclusive => (
             if closed {
                 ImplDeliveryKind::ClosedWithPartialReport
             } else {
@@ -1107,7 +1438,7 @@ fn classify_terminal_exit_files(
             Some(pending.report_path.as_path()),
         ),
         SlotFileState::Empty => match inspect_slot_file(&pending.question_path) {
-            SlotFileState::HasText | SlotFileState::Inconclusive => (
+            SlotFileState::HasText(_) | SlotFileState::Inconclusive => (
                 if closed {
                     ImplDeliveryKind::ClosedWithQuestion
                 } else {
@@ -1334,7 +1665,13 @@ fn choose_impl_worktree_path(
 fn rollback_impl_worktree(repo_root: &Path, worktree_path: &Path, branch: &str) {
     let remove_cmd =
         crate::worktree::build_worktree_remove_command(repo_root, worktree_path, true, false);
-    if let Err(err) = crate::worktree::run_worktree_command(&remove_cmd) {
+    if let Err(err) = crate::worktree::run_worktree_remove_command_with_recovery(
+        &remove_cmd,
+        repo_root,
+        worktree_path,
+        true,
+        false,
+    ) {
         tracing::warn!(
             path = %worktree_path.display(),
             err = %err,
@@ -1409,6 +1746,7 @@ fn inspect_slot_file(path: &Path) -> SlotFileState {
     let mut total_read = 0u64;
     let mut saw_non_whitespace = false;
     let mut reached_eof = false;
+    let mut hasher = Sha256::new();
 
     while total_read < MAX_REPORT_SCAN_BYTES {
         let remaining = (MAX_REPORT_SCAN_BYTES - total_read) as usize;
@@ -1425,6 +1763,7 @@ fn inspect_slot_file(path: &Path) -> SlotFileState {
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(_) => return SlotFileState::Empty,
         };
+        hasher.update(&chunk[carry_len..carry_len + n]);
         total_read += n as u64;
         let len = carry_len + n;
         let slice = &chunk[..len];
@@ -1461,10 +1800,12 @@ fn inspect_slot_file(path: &Path) -> SlotFileState {
         if carry_len > 0 || !saw_non_whitespace {
             SlotFileState::Empty
         } else {
-            SlotFileState::HasText
+            SlotFileState::HasText(hasher.finalize().into())
         }
     } else if saw_non_whitespace {
-        SlotFileState::HasText
+        // Include total length so changes past MAX_REPORT_SCAN_BYTES also alter the digest.
+        hasher.update(file_len.to_le_bytes());
+        SlotFileState::HasText(hasher.finalize().into())
     } else if file_len > total_read {
         SlotFileState::Inconclusive
     } else {
@@ -1620,14 +1961,14 @@ fn implement_launch(
             argv.push("--dangerously-bypass-hook-trust".into());
         }
         Agent::Claude => {
+            // Bypassed permissions already allow reading the plan and writing the
+            // question/report files. Passing their directory with `--add-dir` makes
+            // Claude stop at an interactive folder-trust dialog in the background tab.
             argv.push("--dangerously-skip-permissions".into());
             argv.extend([
                 "--settings".into(),
                 "{\"skipDangerousModePermissionPrompt\":true}".into(),
             ]);
-            if let Some(dir) = impl_dir {
-                argv.extend(["--add-dir".into(), dir.into()]);
-            }
         }
         Agent::Antigravity => {
             argv.push("--dangerously-skip-permissions".into());
@@ -1778,14 +2119,39 @@ mod tests {
             requested_effort: Some("high".into()),
             worktree_path: PathBuf::from("/tmp/wt/feat-demo"),
             branch: "feat/demo".into(),
+            plan_path: files.plan_path.clone(),
             question_path: files.question_path.clone(),
             report_path: files.report_path.clone(),
             reply_round: 0,
-            notified_question: false,
             notified_finished: false,
             notified_blocked: false,
             notified_idle_without_update: false,
+            last_notified_question_hash: None,
+            last_notified_report_hash: None,
         }
+    }
+
+    fn init_test_repo(repo: &Path) {
+        std::fs::create_dir_all(repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = crate::noninteractive_process::command("git")
+                .current_dir(repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-m", "init"]);
     }
 
     #[test]
@@ -1823,38 +2189,103 @@ mod tests {
     }
 
     #[test]
-    fn implement_launch_builds_harness_specific_argv() {
+    fn implement_launch_builds_exact_harness_specific_argv() {
         let dir = unique_temp_dir("argv");
         let mut next_seq = 1;
         let files = allocate_impl_files(&dir, &mut next_seq, "# Plan").unwrap();
         let wt = PathBuf::from("/tmp/wt/feat-cache");
+        let expected_prompt = |skill: &str| {
+            format!(
+                "{skill}\n\n**Impl ID:** `impl-1`\n**Worktree:** `/tmp/wt/feat-cache` (branch `feat/cache`)\n**Plan file:** `{}`\n**Question file:** `{}`\n**Report file:** `{}`\n**Env:** uv run\n",
+                files.plan_path.display(),
+                files.question_path.display(),
+                files.report_path.display(),
+            )
+        };
+        let make_params = |kind: Agent| AgentHandoffImplementParams {
+            parent_pane_id: None,
+            workspace_id: "w1".into(),
+            repo_root: "/tmp/repo".into(),
+            kind: crate::detect::agent_label(kind).into(),
+            plan: "# Plan".into(),
+            branch: Some("feat/cache".into()),
+            base: None,
+            model: Some("opus".into()),
+            effort: Some("high".into()),
+            env: Some("uv run".into()),
+        };
 
-        for (kind, expected_skill) in [
-            (Agent::Codex, "$nstack:implement"),
-            (Agent::Claude, "/nstack:implement"),
-            (Agent::Antigravity, "/nstack:implement"),
-        ] {
-            let params = AgentHandoffImplementParams {
-                parent_pane_id: None,
-                workspace_id: "w1".into(),
-                repo_root: "/tmp/repo".into(),
-                kind: crate::detect::agent_label(kind).into(),
-                plan: "# Plan".into(),
-                branch: Some("feat/cache".into()),
-                base: None,
-                model: Some("opus".into()),
-                effort: Some("high".into()),
-                env: Some("uv run".into()),
-            };
-            let (label, argv) = implement_launch(kind, &params, &files, &wt, "feat/cache").unwrap();
-            assert_eq!(label, "Impl · feat/cache");
-            let joined = argv.join(" ");
-            assert!(joined.contains(expected_skill));
-            assert!(joined.contains(&files.plan_path.display().to_string()));
-            assert!(joined.contains(&files.question_path.display().to_string()));
-            assert!(joined.contains(&files.report_path.display().to_string()));
-            assert!(joined.contains("uv run"));
-        }
+        let (label, codex_argv) = implement_launch(
+            Agent::Codex,
+            &make_params(Agent::Codex),
+            &files,
+            &wt,
+            "feat/cache",
+        )
+        .unwrap();
+        assert_eq!(label, "Impl · feat/cache");
+        assert_eq!(
+            codex_argv,
+            vec![
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--dangerously-bypass-hook-trust",
+                "--model=opus",
+                "-c",
+                "model_reasoning_effort=\"high\"",
+                "--",
+                &expected_prompt("$nstack:implement"),
+            ]
+        );
+
+        let (_, claude_argv) = implement_launch(
+            Agent::Claude,
+            &make_params(Agent::Claude),
+            &files,
+            &wt,
+            "feat/cache",
+        )
+        .unwrap();
+        // Claude must NOT receive --add-dir so it never pauses on a background trust prompt.
+        assert_eq!(
+            claude_argv,
+            vec![
+                "claude",
+                "--dangerously-skip-permissions",
+                "--settings",
+                "{\"skipDangerousModePermissionPrompt\":true}",
+                "--model=opus",
+                "--effort=high",
+                "--",
+                &expected_prompt("/nstack:implement"),
+            ]
+        );
+
+        let (_, agy_argv) = implement_launch(
+            Agent::Antigravity,
+            &make_params(Agent::Antigravity),
+            &files,
+            &wt,
+            "feat/cache",
+        )
+        .unwrap();
+        assert_eq!(
+            agy_argv,
+            vec![
+                "agy",
+                "--dangerously-skip-permissions",
+                "--add-dir",
+                "/tmp/wt/feat-cache",
+                "--add-dir",
+                dir.to_str().unwrap(),
+                "--model=opus",
+                "--effort=high",
+                &format!(
+                    "--prompt-interactive={}",
+                    expected_prompt("/nstack:implement")
+                ),
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1988,6 +2419,199 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn program_status_cleared_does_not_drop_implementer_tracking() {
+        let dir = unique_temp_dir("status-cleared");
+        let mut next_seq = 1;
+        let files = allocate_impl_files(&dir, &mut next_seq, "# Plan").unwrap();
+        let (mut app, _parent_pane, parent_public_id, _parent_tid, mut parent_rx) =
+            test_app_with_parent_runtime();
+
+        let impl_tab = app.state.workspaces[0].test_add_tab(Some("Impl · status"));
+        app.state.ensure_test_terminals();
+        let impl_pane = app.state.workspaces[0].tabs[impl_tab].root_pane;
+        let impl_tid = app.state.workspaces[0]
+            .terminal_id(impl_pane)
+            .unwrap()
+            .clone();
+        {
+            let t = app.state.terminals.get_mut(&impl_tid).unwrap();
+            t.detected_agent = Some(Agent::Claude);
+            t.state = AgentState::Idle;
+        }
+        let (impl_rt, _impl_rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.terminal_runtimes.insert(impl_tid, impl_rt);
+        let impl_public_id = app.public_pane_id(0, impl_pane).unwrap();
+        app.pending_implementations.insert(
+            impl_pane,
+            make_pending(
+                &files.impl_id,
+                Some(parent_public_id),
+                &impl_public_id,
+                &files,
+            ),
+        );
+
+        let mut cleared = make_update(impl_pane, AgentState::Blocked, AgentState::Unknown, true);
+        cleared.program_status_cleared = true;
+        app.handle_impl_pane_state_update(&cleared);
+
+        // Must stay tracked, keep placeholder files, and send no false exit notification.
+        assert!(app.pending_implementations.contains_key(&impl_pane));
+        assert!(files.report_path.exists());
+        assert!(parent_rx.try_recv().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn direct_tab_answer_still_delivers_new_question_and_final_report() {
+        let dir = unique_temp_dir("direct-tab");
+        let mut next_seq = 1;
+        let files = allocate_impl_files(&dir, &mut next_seq, "# Plan").unwrap();
+        let (mut app, _parent_pane, parent_public_id, _parent_tid, mut parent_rx) =
+            test_app_with_parent_runtime();
+
+        let impl_tab = app.state.workspaces[0].test_add_tab(Some("Impl · direct"));
+        app.state.ensure_test_terminals();
+        let impl_pane = app.state.workspaces[0].tabs[impl_tab].root_pane;
+        let impl_public_id = app.public_pane_id(0, impl_pane).unwrap();
+        app.pending_implementations.insert(
+            impl_pane,
+            make_pending(
+                &files.impl_id,
+                Some(parent_public_id),
+                &impl_public_id,
+                &files,
+            ),
+        );
+
+        // 1. Question 1 notified.
+        std::fs::write(&files.question_path, "Question 1: A or B?").unwrap();
+        app.handle_impl_pane_state_update(&make_update(
+            impl_pane,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        let q1 = recv_submitted(&mut parent_rx).await;
+        assert!(q1.contains("needs decision"), "{q1}");
+
+        // 2. User answers directly in the implementer tab (question.md NOT cleared),
+        //    implementer asks a second question by overwriting question.md.
+        app.handle_impl_pane_state_update(&make_update(
+            impl_pane,
+            AgentState::Idle,
+            AgentState::Working,
+            false,
+        ));
+        std::fs::write(&files.question_path, "Question 2: C or D?").unwrap();
+        app.handle_impl_pane_state_update(&make_update(
+            impl_pane,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        let q2 = recv_submitted(&mut parent_rx).await;
+        assert!(q2.contains("needs decision"), "{q2}");
+
+        // 3. User answers directly in the tab again (question.md STILL has Question 2),
+        //    implementer finishes and writes report.md -> finished MUST be delivered!
+        app.handle_impl_pane_state_update(&make_update(
+            impl_pane,
+            AgentState::Idle,
+            AgentState::Working,
+            false,
+        ));
+        std::fs::write(&files.report_path, "## Summary\nAll done.").unwrap();
+        app.handle_impl_pane_state_update(&make_update(
+            impl_pane,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        let finished = recv_submitted(&mut parent_rx).await;
+        assert!(finished.contains("finished"), "{finished}");
+        assert!(app.pending_implementations[&impl_pane].notified_finished);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn close_keeps_tracking_when_tab_is_split_until_extra_pane_is_closed() {
+        let dir = unique_temp_dir("split-close");
+        let mut next_seq = 1;
+        let files = allocate_impl_files(&dir, &mut next_seq, "# Plan").unwrap();
+        let (mut app, _parent_pane, parent_public_id, _parent_tid, _parent_rx) =
+            test_app_with_parent_runtime();
+
+        let impl_tab = app.state.workspaces[0].test_add_tab(Some("Impl · split"));
+        app.state.ensure_test_terminals();
+        let impl_pane = app.state.workspaces[0].tabs[impl_tab].root_pane;
+        let impl_tid = app.state.workspaces[0]
+            .terminal_id(impl_pane)
+            .unwrap()
+            .clone();
+        {
+            let t = app.state.terminals.get_mut(&impl_tid).unwrap();
+            t.detected_agent = Some(Agent::Codex);
+            t.state = AgentState::Idle;
+        }
+        let (impl_rt, mut impl_rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.terminal_runtimes.insert(impl_tid, impl_rt);
+        let impl_public_id = app.public_pane_id(0, impl_pane).unwrap();
+        app.pending_implementations.insert(
+            impl_pane,
+            make_pending(
+                &files.impl_id,
+                Some(parent_public_id),
+                &impl_public_id,
+                &files,
+            ),
+        );
+
+        // Split the implementer tab.
+        app.state.workspaces[0].active_tab = impl_tab;
+        let extra_pane = app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+        app.state.ensure_test_terminals();
+
+        // Close fails cleanly AND preserves tracking so reply and retry still work.
+        let failed_close = app.handle_agent_handoff_implement_close(
+            "c1".into(),
+            AgentHandoffImplementCloseParams {
+                impl_id: files.impl_id.clone(),
+            },
+        );
+        assert!(
+            failed_close.contains("\"code\":\"impl_close_failed\""),
+            "{failed_close}"
+        );
+        assert!(app.pending_implementations.contains_key(&impl_pane));
+
+        let reply = app.handle_agent_handoff_implement_reply(
+            "r1".into(),
+            AgentHandoffImplementReplyParams {
+                impl_id: files.impl_id.clone(),
+                text: "still tracked".into(),
+            },
+        );
+        assert!(reply.contains("\"type\":\"ok\""), "{reply}");
+        assert_eq!(recv_submitted(&mut impl_rx).await, "still tracked");
+
+        // Close the extra pane (returns false since the workspace still has panes), then retry close -> succeeds!
+        assert!(!app.state.workspaces[0].close_pane(extra_pane));
+        let ok_close = app.handle_agent_handoff_implement_close(
+            "c2".into(),
+            AgentHandoffImplementCloseParams {
+                impl_id: files.impl_id.clone(),
+            },
+        );
+        assert!(ok_close.contains("\"type\":\"ok\""), "{ok_close}");
+        assert!(!app.pending_implementations.contains_key(&impl_pane));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn reply_rejects_when_working_or_blocked_and_question_beats_report() {
         let dir = unique_temp_dir("guards");
         let mut next_seq = 1;
@@ -2071,7 +2695,6 @@ mod tests {
         let f2 = allocate_impl_files(&dir, &mut next_seq, "# Plan 2").unwrap();
         let (mut app, _parent_pane, parent_public_id, parent_tid, _parent_rx) =
             test_app_with_parent_runtime();
-        // Keep parent Working so notifications queue into deferred_impl_deliveries.
         app.state.terminals.get_mut(&parent_tid).unwrap().state = AgentState::Working;
 
         let tab1 = app.state.workspaces[0].test_add_tab(Some("Impl · one"));
@@ -2087,12 +2710,10 @@ mod tests {
         let unfinished_entry = make_pending(&f2.impl_id, Some(parent_public_id), "p2", &f2);
         app.pending_implementations.insert(p2, unfinished_entry);
 
-        // Close both tabs manually (without handoff-implement close).
         app.state.workspaces[0].close_tab(tab2);
         app.state.workspaces[0].close_tab(tab1);
         app.prune_closed_impl_state();
 
-        // Only the unfinished implementer should alert the parent.
         assert_eq!(app.deferred_impl_deliveries.len(), 1);
         assert_eq!(app.deferred_impl_deliveries[0].impl_id, f2.impl_id);
         assert_eq!(
@@ -2104,54 +2725,208 @@ mod tests {
     }
 
     #[test]
-    fn launch_provisions_isolated_git_worktree_and_branch() {
+    fn provision_worktree_rolls_back_on_hook_failure_and_preserves_existing_branch() {
         let dir = unique_temp_dir("git-wt");
         let repo = dir.join("repo");
         let wt_root = dir.join("worktrees");
-        std::fs::create_dir_all(&repo).unwrap();
+        init_test_repo(&repo);
 
-        let git = |args: &[&str]| {
-            let out = crate::noninteractive_process::command("git")
-                .current_dir(&repo)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        git(&["init", "-b", "main"]);
-        git(&["config", "user.email", "test@example.com"]);
-        git(&["config", "user.name", "Test"]);
-        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
-        git(&["add", "README.md"]);
-        git(&["commit", "-m", "init"]);
+        // Create a pre-existing branch that must NOT be deleted when a duplicate launch fails.
+        let out = crate::noninteractive_process::command("git")
+            .current_dir(&repo)
+            .args(["branch", "feat/preexisting"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
 
         let info = crate::workspace::git_worktree_info(&repo).unwrap();
         let space = crate::workspace::git_space_metadata(&repo).unwrap();
-        let wt_path =
-            choose_impl_worktree_path(&wt_root, &space.repo_name, "feat/impl-test", "impl-1")
+        let existing_wt =
+            choose_impl_worktree_path(&wt_root, &space.repo_name, "feat/preexisting", "impl-1")
                 .unwrap();
-        std::fs::create_dir_all(wt_path.parent().unwrap()).unwrap();
-        let cmd = crate::worktree::build_worktree_add_new_branch_command(
+        let err = provision_isolated_impl_worktree(
             &info.repo_root,
-            &wt_path,
-            "feat/impl-test",
+            &existing_wt,
+            "feat/preexisting",
             "HEAD",
-            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert!(
+            crate::worktree::local_branch_exists(&info.repo_root, "feat/preexisting", false)
+                .unwrap()
         );
-        crate::worktree::run_worktree_command(&cmd).unwrap();
-        assert!(wt_path.join("README.md").is_file());
+
+        // Failing post-checkout hook leaves git returning non-zero after creating checkout+branch:
+        // provision_isolated_impl_worktree must roll back both so a subsequent retry succeeds.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let hook = repo.join(".git/hooks/post-checkout");
+            std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let hook_wt =
+                choose_impl_worktree_path(&wt_root, &space.repo_name, "feat/hook-fail", "impl-2")
+                    .unwrap();
+            assert!(provision_isolated_impl_worktree(
+                &info.repo_root,
+                &hook_wt,
+                "feat/hook-fail",
+                "HEAD",
+            )
+            .is_err());
+            assert!(!hook_wt.exists());
+            assert!(!crate::worktree::local_branch_exists(
+                &info.repo_root,
+                "feat/hook-fail",
+                false
+            )
+            .unwrap());
+
+            // Remove the failing hook and confirm the same branch succeeds cleanly.
+            std::fs::remove_file(&hook).unwrap();
+            provision_isolated_impl_worktree(&info.repo_root, &hook_wt, "feat/hook-fail", "HEAD")
+                .unwrap();
+            assert!(hook_wt.join("README.md").is_file());
+            assert_eq!(
+                crate::workspace::git_branch(&hook_wt).as_deref(),
+                Some("feat/hook-fail")
+            );
+            rollback_impl_worktree(&info.repo_root, &hook_wt, "feat/hook-fail");
+            assert!(!hook_wt.exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deferred_launch_runs_worktree_creation_off_app_loop() {
+        let dir = unique_temp_dir("deferred-launch");
+        let repo = dir.join("repo");
+        let wt_root = dir.join("worktrees");
+        init_test_repo(&repo);
+
+        let (mut app, _parent_pane, parent_public_id, _parent_tid, _parent_rx) =
+            test_app_with_parent_runtime();
+        app.state.worktree_directory = wt_root.clone();
+        let workspace_id = app.public_workspace_id(0);
+        let (respond_tx, respond_rx) = std::sync::mpsc::channel();
+
+        let request = Request {
+            id: "req_impl_launch".into(),
+            method: crate::api::schema::Method::AgentHandoffImplement(
+                AgentHandoffImplementParams {
+                    parent_pane_id: Some(parent_public_id),
+                    workspace_id,
+                    repo_root: repo.to_string_lossy().into_owned(),
+                    kind: "codex".into(),
+                    plan: "# Plan\nShip feature.".into(),
+                    branch: Some("feat/deferred-wt".into()),
+                    base: Some("HEAD".into()),
+                    model: None,
+                    effort: None,
+                    env: None,
+                },
+            ),
+        };
+
+        assert!(app.handle_deferred_implement_api_request(request, respond_tx));
+        // Background thread sends ImplWorktreeReady event.
+        let event = tokio::time::timeout(Duration::from_secs(5), app.event_rx.recv())
+            .await
+            .expect("timed out waiting for ImplWorktreeReady")
+            .expect("event channel closed");
+        let AppEvent::ImplWorktreeReady(ready) = event else {
+            panic!("expected ImplWorktreeReady, got {event:?}");
+        };
+        assert!(ready.result.is_ok(), "{:?}", ready.result);
+        assert!(ready.worktree_path.starts_with(&wt_root));
+        assert_eq!(ready.branch, "feat/deferred-wt");
+        assert!(ready.worktree_path.join("README.md").is_file());
+
+        // Clean up the worktree and allocated files without spawning a real codex process.
+        rollback_impl_worktree(&ready.source_repo_root, &ready.worktree_path, &ready.branch);
+        cleanup_allocated_files(&ready.allocated);
+        let _ = respond_rx;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn active_implementations_survive_live_server_handoff() {
+        let dir = unique_temp_dir("live-handoff");
+        let mut next_seq = 5;
+        let files = allocate_impl_files(&dir, &mut next_seq, "# Plan").unwrap();
+        let (mut old_app, _parent_pane, parent_public_id, _parent_tid, _parent_rx) =
+            test_app_with_parent_runtime();
+
+        let impl_tab = old_app.state.workspaces[0].test_add_tab(Some("Impl · feat/demo"));
+        old_app.state.ensure_test_terminals();
+        let old_pane = old_app.state.workspaces[0].tabs[impl_tab].root_pane;
+        let old_public_id = old_app.public_pane_id(0, old_pane).unwrap();
+        old_app.pending_implementations.insert(
+            old_pane,
+            make_pending(
+                &files.impl_id,
+                Some(parent_public_id.clone()),
+                &old_public_id,
+                &files,
+            ),
+        );
+
+        let captured = old_app.capture_handoff_implementations();
+        let json = serde_json::to_string(&captured).unwrap();
+        let decoded: Vec<HandoffImplementationState> = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].impl_id, "impl-5");
+
+        // Restore into a new App with the preserved workspace ID (as restore_handoff does)
+        // and a remapped pane ID via pane_id_aliases.
+        let (mut new_app, _new_parent, _new_parent_pub, _new_parent_tid, mut new_parent_rx) =
+            test_app_with_parent_runtime();
+        new_app.state.workspaces[0].id = old_app.state.workspaces[0].id.clone();
+        let new_tab = new_app.state.workspaces[0].test_add_tab(Some("Impl · feat/demo"));
+        new_app.state.ensure_test_terminals();
+        let new_pane = new_app.state.workspaces[0].tabs[new_tab].root_pane;
+        new_app
+            .state
+            .pane_id_aliases
+            .insert(decoded[0].pane_raw_id, new_pane);
+
+        new_app.restore_handoff_implementations(decoded);
+        assert!(new_app.pending_implementations.contains_key(&new_pane));
+        assert!(new_app.next_impl_seq >= 6);
+
+        // Metadata tokens are restored onto the terminal for sidebar grouping.
+        let new_tid = new_app.state.workspaces[0]
+            .terminal_id(new_pane)
+            .unwrap()
+            .clone();
+        let tokens = new_app.state.terminals[&new_tid].metadata_tokens.values();
         assert_eq!(
-            crate::workspace::git_branch(&wt_path).as_deref(),
-            Some("feat/impl-test")
+            tokens
+                .get(crate::api::review::AGENT_ROLE)
+                .map(String::as_str),
+            Some("implementer")
         );
-        // Rollback removes both the worktree and branch cleanly.
-        rollback_impl_worktree(&info.repo_root, &wt_path, "feat/impl-test");
-        assert!(!wt_path.exists());
+        assert_eq!(
+            tokens
+                .get(crate::api::implement::IMPL_ID)
+                .map(String::as_str),
+            Some("impl-5")
+        );
+
+        // Finish callback still fires to parent after handoff!
+        std::fs::write(&files.report_path, "## Summary\nRestored ok.").unwrap();
+        new_app.handle_impl_pane_state_update(&make_update(
+            new_pane,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        let delivered = recv_submitted(&mut new_parent_rx).await;
+        assert!(delivered.contains("[impl-5] finished"), "{delivered}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

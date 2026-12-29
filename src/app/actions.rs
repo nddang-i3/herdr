@@ -1402,6 +1402,7 @@ impl AppState {
             AppEvent::WorktreeRuntimeRestoreFailed { .. }
             | AppEvent::RetryReviewDelivery { .. }
             | AppEvent::RetryImplDelivery { .. }
+            | AppEvent::ImplWorktreeReady(..)
             | AppEvent::CloseCompletedReviewerTab { .. } => Vec::new(),
             AppEvent::UpdateReady {
                 version,

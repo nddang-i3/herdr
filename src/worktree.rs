@@ -277,7 +277,7 @@ pub(crate) fn build_worktree_add_existing_branch_command(
     }
 }
 
-fn local_branch_exists(
+pub(crate) fn local_branch_exists(
     repo_root: &Path,
     branch: &str,
     trust_repository: bool,
