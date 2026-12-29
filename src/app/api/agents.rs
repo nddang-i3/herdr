@@ -12,19 +12,40 @@ use super::responses::{encode_error, encode_error_body, encode_success};
 
 const AGENT_PROMPT_SUBMIT_DELAY: Duration = Duration::from_millis(300);
 
+#[derive(Debug)]
+pub(super) enum PromptSubmissionError {
+    QueueFull(String),
+    Failed(String),
+}
+
+impl PromptSubmissionError {
+    pub(super) fn into_message(self) -> String {
+        match self {
+            Self::QueueFull(msg) | Self::Failed(msg) => msg,
+        }
+    }
+}
+
 pub(super) fn queue_agent_prompt_submission(
     runtime: &crate::terminal::TerminalRuntime,
     expected_agent: Option<crate::detect::Agent>,
     prompt_text: &str,
     submit_deadline: Option<std::time::Instant>,
-) -> Result<std::sync::mpsc::Receiver<std::io::Result<()>>, String> {
+) -> Result<std::sync::mpsc::Receiver<std::io::Result<()>>, PromptSubmissionError> {
     if expected_agent == Some(crate::detect::Agent::GithubCopilot) {
         // Copilot ignores synthetic Enter after focus loss until it receives focus gained.
         let focus = crate::ghostty::encode_focus(crate::ghostty::FocusEvent::Gained)
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| PromptSubmissionError::Failed(err.to_string()))?;
         runtime
             .try_send_bytes(Bytes::from(focus))
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| match err {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                    PromptSubmissionError::QueueFull(err.to_string())
+                }
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                    PromptSubmissionError::Failed(err.to_string())
+                }
+            })?;
     }
     let (text, enter) = crate::app::api_helpers::encode_api_submission_parts(runtime, prompt_text);
     #[cfg(windows)]
@@ -42,7 +63,13 @@ pub(super) fn queue_agent_prompt_submission(
             AGENT_PROMPT_SUBMIT_DELAY,
             submit_deadline,
         )
-        .map_err(|err| err.to_string())
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                PromptSubmissionError::QueueFull(err.to_string())
+            } else {
+                PromptSubmissionError::Failed(err.to_string())
+            }
+        })
 }
 
 // Codex's Windows input reader does not surface bracketed paste. It detects the prompt as a
@@ -268,9 +295,13 @@ impl App {
             .and_then(|wait| wait.submission_deadline);
         #[cfg(not(windows))]
         let submit_deadline = None;
-        let completion =
-            queue_agent_prompt_submission(runtime, Some(expected_agent), &params.text, submit_deadline)
-                .map_err(|err| encode_error(id.clone(), "agent_prompt_failed", err))?;
+        let completion = queue_agent_prompt_submission(
+            runtime,
+            Some(expected_agent),
+            &params.text,
+            submit_deadline,
+        )
+        .map_err(|err| encode_error(id.clone(), "agent_prompt_failed", err.into_message()))?;
         Ok((id, agent, completion))
     }
 

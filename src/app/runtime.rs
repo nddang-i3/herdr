@@ -35,8 +35,12 @@ impl App {
 
     pub(crate) fn shutdown_detached_terminal_runtimes(&mut self) {
         let terminal_ids = std::mem::take(&mut self.state.terminal_runtime_shutdowns);
+        let had_shutdowns = !terminal_ids.is_empty();
         for terminal_id in terminal_ids {
             self.shutdown_terminal_runtime(terminal_id);
+        }
+        if had_shutdowns {
+            self.prune_closed_review_state();
         }
     }
 

@@ -33,6 +33,8 @@ pub(super) fn command() -> Command {
             .required(true).help("Problem or desired behavior (repeatable)"))
         .arg(Arg::new("constraint").long("constraint").value_name("TEXT").action(ArgAction::Append)
             .help("Agreed boundary or non-goal (repeatable)"))
+        .arg(Arg::new("keep_open").long("keep-open").action(ArgAction::SetTrue)
+            .help("Keep the reviewer tab open after the review finishes"))
         .after_help("Supply 2–5 statements in total, including at least one intent. Requires nstack's review skill. Returns the tab and root pane IDs.")
 }
 
@@ -106,6 +108,7 @@ pub(super) fn params(matches: &ArgMatches) -> Result<AgentHandoffReviewParams, P
         effort: value("effort"),
         env: value("env"),
         intent,
+        keep_open: matches.get_flag("keep_open"),
     })
 }
 

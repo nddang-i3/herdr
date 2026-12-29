@@ -169,6 +169,7 @@ pub struct App {
     pub(crate) pending_review_reports:
         HashMap<crate::layout::PaneId, api::review::PendingReviewReport>,
     pub(crate) deferred_review_deliveries: Vec<api::review::PendingReviewDelivery>,
+    pub(crate) pending_review_retry_parents: std::collections::HashSet<String>,
     pub(crate) config_reloaded_from_disk: bool,
     client_shell_keybindings_profile: Option<String>,
     endpoint_commands: custom_commands::EndpointCommandRegistry,
@@ -704,6 +705,7 @@ impl App {
             next_review_seq: 1,
             pending_review_reports: HashMap::new(),
             deferred_review_deliveries: Vec::new(),
+            pending_review_retry_parents: std::collections::HashSet::new(),
             config_reloaded_from_disk: false,
             client_shell_keybindings_profile,
             endpoint_commands,

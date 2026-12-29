@@ -285,4 +285,7 @@ pub struct AgentHandoffReviewParams {
     pub env: Option<String>,
     /// Two to five statements of intent or agreed constraints.
     pub intent: Vec<String>,
+    /// Keep the reviewer tab open after the review finishes instead of auto-closing it.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub keep_open: bool,
 }
