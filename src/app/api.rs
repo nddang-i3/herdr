@@ -9,7 +9,7 @@ mod panes;
 pub(crate) mod plugins;
 mod preview;
 pub(super) mod responses;
-mod review;
+pub(crate) mod review;
 mod session;
 mod tabs;
 mod workspaces;
@@ -759,6 +759,8 @@ impl App {
                 },
             });
         }
+
+        self.handle_review_pane_state_update(update);
     }
 
     pub(crate) fn sync_toast_deadline(

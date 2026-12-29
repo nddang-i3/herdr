@@ -7,6 +7,8 @@ use super::schema::AgentHandoffReviewParams;
 
 // Shared metadata on the reviewer terminal, also available through agent.get.
 pub(crate) const AGENT_ROLE: &str = "herdr_agent_role";
+pub(crate) const REVIEW_ID: &str = "herdr_review_id";
+pub(crate) const REVIEW_REPORT: &str = "herdr_review_report";
 pub(crate) const REVIEW_PARENT: &str = "herdr_review_parent";
 pub(crate) const REVIEW_MODEL: &str = "herdr_review_model";
 pub(crate) const REVIEW_EFFORT: &str = "herdr_review_effort";

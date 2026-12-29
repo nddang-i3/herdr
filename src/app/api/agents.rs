@@ -12,6 +12,39 @@ use super::responses::{encode_error, encode_error_body, encode_success};
 
 const AGENT_PROMPT_SUBMIT_DELAY: Duration = Duration::from_millis(300);
 
+pub(super) fn queue_agent_prompt_submission(
+    runtime: &crate::terminal::TerminalRuntime,
+    expected_agent: Option<crate::detect::Agent>,
+    prompt_text: &str,
+    submit_deadline: Option<std::time::Instant>,
+) -> Result<std::sync::mpsc::Receiver<std::io::Result<()>>, String> {
+    if expected_agent == Some(crate::detect::Agent::GithubCopilot) {
+        // Copilot ignores synthetic Enter after focus loss until it receives focus gained.
+        let focus = crate::ghostty::encode_focus(crate::ghostty::FocusEvent::Gained)
+            .map_err(|err| err.to_string())?;
+        runtime
+            .try_send_bytes(Bytes::from(focus))
+            .map_err(|err| err.to_string())?;
+    }
+    let (text, enter) = crate::app::api_helpers::encode_api_submission_parts(runtime, prompt_text);
+    #[cfg(windows)]
+    let text = if expected_agent == Some(crate::detect::Agent::Codex) {
+        let mut text = text;
+        append_codex_paste_boundary(runtime, &mut text);
+        text
+    } else {
+        text
+    };
+    runtime
+        .queue_user_input_submission(
+            Bytes::from(text),
+            Bytes::from(enter),
+            AGENT_PROMPT_SUBMIT_DELAY,
+            submit_deadline,
+        )
+        .map_err(|err| err.to_string())
+}
+
 // Codex's Windows input reader does not surface bracketed paste. It detects the prompt as a
 // "paste burst" and, while that burst is buffered, rewrites a following Enter into a newline
 // instead of submitting. The burst only flushes after an idle timeout, so any size-based delay is
@@ -235,36 +268,9 @@ impl App {
             .and_then(|wait| wait.submission_deadline);
         #[cfg(not(windows))]
         let submit_deadline = None;
-        if expected_agent == crate::detect::Agent::GithubCopilot {
-            // Copilot ignores synthetic Enter after focus loss until it receives focus gained.
-            let focus = match crate::ghostty::encode_focus(crate::ghostty::FocusEvent::Gained) {
-                Ok(focus) => focus,
-                Err(err) => {
-                    return Err(encode_error(id, "agent_prompt_failed", err.to_string()));
-                }
-            };
-            if let Err(err) = runtime.try_send_bytes(Bytes::from(focus)) {
-                return Err(encode_error(id, "agent_prompt_failed", err.to_string()));
-            }
-        }
-        let (text, enter) =
-            crate::app::api_helpers::encode_api_submission_parts(runtime, &params.text);
-        #[cfg(windows)]
-        let text = if expected_agent == crate::detect::Agent::Codex {
-            let mut text = text;
-            append_codex_paste_boundary(runtime, &mut text);
-            text
-        } else {
-            text
-        };
-        let completion = runtime
-            .queue_user_input_submission(
-                Bytes::from(text),
-                Bytes::from(enter),
-                AGENT_PROMPT_SUBMIT_DELAY,
-                submit_deadline,
-            )
-            .map_err(|err| encode_error(id.clone(), "agent_prompt_failed", err.to_string()))?;
+        let completion =
+            queue_agent_prompt_submission(runtime, Some(expected_agent), &params.text, submit_deadline)
+                .map_err(|err| encode_error(id.clone(), "agent_prompt_failed", err))?;
         Ok((id, agent, completion))
     }
 
