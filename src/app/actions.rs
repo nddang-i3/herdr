@@ -180,6 +180,9 @@ pub struct PaneStateUpdate {
     pub agent_name_changed: bool,
     pub agent_released: bool,
     pub agent_release_status: Option<crate::api::schema::AgentStatus>,
+    /// The release only came from the program withdrawing its reported status.
+    /// Its process may still be running.
+    pub program_status_cleared: bool,
     pub suppress_completion: bool,
 }
 
@@ -323,6 +326,7 @@ impl AppState {
                     agent_name_changed: false,
                     agent_released: false,
                     agent_release_status: None,
+                    program_status_cleared: false,
                     suppress_completion: false,
                 };
                 Some(update)
@@ -1503,6 +1507,7 @@ impl AppState {
                     |terminal| terminal.set_program_status_at(status, observed_at),
                 )
                 .map(|mut update| {
+                    update.program_status_cleared = status.is_none();
                     if update.agent_released && update.previous_state == AgentState::Idle {
                         // A completed reporter may clear before an idle wait observes it.
                         update.agent_release_status = Some(crate::api::schema::AgentStatus::Idle);
@@ -1809,6 +1814,7 @@ impl AppState {
             agent_name_changed,
             agent_released,
             agent_release_status: agent_released.then(|| pane_agent_status(change.state, seen)),
+            program_status_cleared: false,
             suppress_completion,
         };
         Some(update)
