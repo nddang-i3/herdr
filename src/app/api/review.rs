@@ -1,5 +1,5 @@
-use std::fs::OpenOptions;
-use std::io::ErrorKind;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use crate::api::schema::{AgentHandoffReviewParams, ReviewTarget};
@@ -8,6 +8,9 @@ use crate::app::App;
 use crate::detect::{Agent, AgentState};
 
 use super::responses::encode_error;
+
+const MAX_REPORT_PEEK_BYTES: u64 = 8 * 1024;
+const MAX_DELIVERY_RETRIES: u8 = 3;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingReviewReport {
@@ -19,12 +22,35 @@ pub(crate) struct PendingReviewReport {
     pub(crate) requested_effort: Option<String>,
     pub(crate) target_summary: String,
     pub(crate) report_path: PathBuf,
+    pub(crate) notified_blocked: bool,
+    pub(crate) notified_idle_without_report: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReviewDeliveryKind {
+    Finished,
+    Blocked,
+    IdleWithoutReport,
+    ExitedWithoutReport,
+    ClosedWithoutReport,
+}
+
+impl ReviewDeliveryKind {
+    fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Finished | Self::ExitedWithoutReport | Self::ClosedWithoutReport
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingReviewDelivery {
+    pub(crate) review_id: String,
+    pub(crate) kind: ReviewDeliveryKind,
     pub(crate) parent_pane_id: String,
     pub(crate) message: String,
+    pub(crate) retries: u8,
 }
 
 impl App {
@@ -95,6 +121,17 @@ impl App {
                     REVIEW_REPORT,
                 };
 
+                let trimmed_model = params
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .map(ToOwned::to_owned);
+                let trimmed_effort = params
+                    .effort
+                    .as_deref()
+                    .map(str::trim)
+                    .map(ToOwned::to_owned);
+
                 // The role belongs to the terminal even without a visible author.
                 let parent = params
                     .parent_pane_id
@@ -108,8 +145,8 @@ impl App {
                         (REVIEW_ID.to_owned(), Some(review_id.clone())),
                         (REVIEW_REPORT.to_owned(), Some(report_path_str)),
                         (REVIEW_PARENT.to_owned(), parent.clone()),
-                        (REVIEW_MODEL.to_owned(), params.model.clone()),
-                        (REVIEW_EFFORT.to_owned(), params.effort.clone()),
+                        (REVIEW_MODEL.to_owned(), trimmed_model.clone()),
+                        (REVIEW_EFFORT.to_owned(), trimmed_effort.clone()),
                     ]
                     .into(),
                     None,
@@ -128,10 +165,12 @@ impl App {
                             parent_pane_id,
                             reviewer_pane_id,
                             harness_label: crate::detect::agent_label(kind).into(),
-                            requested_model: params.model,
-                            requested_effort: params.effort,
+                            requested_model: trimmed_model,
+                            requested_effort: trimmed_effort,
                             target_summary,
                             report_path,
+                            notified_blocked: false,
+                            notified_idle_without_report: false,
                         },
                     );
                 }
@@ -150,8 +189,12 @@ impl App {
 
     pub(crate) fn handle_review_pane_state_update(&mut self, update: &PaneStateUpdate) {
         if let Some(pending) = self.pending_review_reports.get(&update.pane_id) {
-            let ready = (update.state == AgentState::Idle || update.agent_released)
-                && report_file_has_content(&pending.report_path);
+            let review_id = pending.review_id.clone();
+            let notified_blocked = pending.notified_blocked;
+            let notified_idle_without_report = pending.notified_idle_without_report;
+            let has_content = report_file_has_content(&pending.report_path);
+            let ready = (update.state == AgentState::Idle || update.agent_released) && has_content;
+
             if ready {
                 let pending = self
                     .pending_review_reports
@@ -159,18 +202,120 @@ impl App {
                     .expect("pending review report was just checked");
                 let (resolved_model, resolved_effort) =
                     self.resolve_review_model_and_effort(update.ws_idx, update.pane_id, &pending);
-                let message = format_review_completion_message(
+                let message = format_review_status_message(
                     &pending.review_id,
+                    ReviewDeliveryKind::Finished,
                     &pending.harness_label,
                     resolved_model.as_deref(),
                     resolved_effort.as_deref(),
                     &pending.target_summary,
                     &pending.reviewer_pane_id,
-                    &pending.report_path,
+                    Some(&pending.report_path),
                 );
-                self.deliver_or_queue_review_notification(pending.parent_pane_id, message);
+                self.deliver_or_queue_review_notification(
+                    pending.review_id,
+                    ReviewDeliveryKind::Finished,
+                    pending.parent_pane_id,
+                    message,
+                    0,
+                );
             } else if update.agent_released {
-                self.pending_review_reports.remove(&update.pane_id);
+                let pending = self
+                    .pending_review_reports
+                    .remove(&update.pane_id)
+                    .expect("pending review report was just checked");
+                remove_empty_placeholder(&pending.report_path);
+                let (resolved_model, resolved_effort) =
+                    self.resolve_review_model_and_effort(update.ws_idx, update.pane_id, &pending);
+                let message = format_review_status_message(
+                    &pending.review_id,
+                    ReviewDeliveryKind::ExitedWithoutReport,
+                    &pending.harness_label,
+                    resolved_model.as_deref(),
+                    resolved_effort.as_deref(),
+                    &pending.target_summary,
+                    &pending.reviewer_pane_id,
+                    None,
+                );
+                self.deliver_or_queue_review_notification(
+                    pending.review_id,
+                    ReviewDeliveryKind::ExitedWithoutReport,
+                    pending.parent_pane_id,
+                    message,
+                    0,
+                );
+            } else if update.state == AgentState::Blocked {
+                let should_notify = !notified_blocked;
+                if should_notify {
+                    let pending_snapshot = {
+                        let entry = self
+                            .pending_review_reports
+                            .get_mut(&update.pane_id)
+                            .expect("pending review report was just checked");
+                        entry.notified_blocked = true;
+                        entry.clone()
+                    };
+                    let (resolved_model, resolved_effort) = self.resolve_review_model_and_effort(
+                        update.ws_idx,
+                        update.pane_id,
+                        &pending_snapshot,
+                    );
+                    let message = format_review_status_message(
+                        &pending_snapshot.review_id,
+                        ReviewDeliveryKind::Blocked,
+                        &pending_snapshot.harness_label,
+                        resolved_model.as_deref(),
+                        resolved_effort.as_deref(),
+                        &pending_snapshot.target_summary,
+                        &pending_snapshot.reviewer_pane_id,
+                        None,
+                    );
+                    self.deliver_or_queue_review_notification(
+                        pending_snapshot.review_id,
+                        ReviewDeliveryKind::Blocked,
+                        pending_snapshot.parent_pane_id,
+                        message,
+                        0,
+                    );
+                }
+            } else {
+                self.evict_stale_review_deliveries(&review_id, ReviewDeliveryKind::Blocked);
+                let finished_turn_without_report = update.state == AgentState::Idle
+                    && update.previous_state == AgentState::Working
+                    && !update.suppress_completion
+                    && !notified_idle_without_report;
+                if finished_turn_without_report {
+                    let pending_snapshot = {
+                        let entry = self
+                            .pending_review_reports
+                            .get_mut(&update.pane_id)
+                            .expect("pending review report was just checked");
+                        entry.notified_idle_without_report = true;
+                        entry.clone()
+                    };
+                    let (resolved_model, resolved_effort) = self.resolve_review_model_and_effort(
+                        update.ws_idx,
+                        update.pane_id,
+                        &pending_snapshot,
+                    );
+                    let message = format_review_status_message(
+                        &pending_snapshot.review_id,
+                        ReviewDeliveryKind::IdleWithoutReport,
+                        &pending_snapshot.harness_label,
+                        resolved_model.as_deref(),
+                        resolved_effort.as_deref(),
+                        &pending_snapshot.target_summary,
+                        &pending_snapshot.reviewer_pane_id,
+                        Some(&pending_snapshot.report_path),
+                    );
+                    self.deliver_or_queue_review_notification(
+                        pending_snapshot.review_id,
+                        ReviewDeliveryKind::IdleWithoutReport,
+                        pending_snapshot.parent_pane_id,
+                        message,
+                        0,
+                    );
+                }
             }
         }
 
@@ -184,6 +329,55 @@ impl App {
                 self.flush_deferred_review_deliveries(&public_pane_id);
             }
         }
+    }
+
+    pub(crate) fn prune_closed_review_state(&mut self) {
+        let closed_reviewers: Vec<_> = self
+            .pending_review_reports
+            .keys()
+            .copied()
+            .filter(|pane_id| self.find_pane(*pane_id).is_none())
+            .collect();
+
+        for reviewer_pane in closed_reviewers {
+            let Some(pending) = self.pending_review_reports.remove(&reviewer_pane) else {
+                continue;
+            };
+            let (kind, report_path) = if report_file_has_content(&pending.report_path) {
+                (ReviewDeliveryKind::Finished, Some(pending.report_path.as_path()))
+            } else {
+                remove_empty_placeholder(&pending.report_path);
+                (ReviewDeliveryKind::ClosedWithoutReport, None)
+            };
+            let message = format_review_status_message(
+                &pending.review_id,
+                kind,
+                &pending.harness_label,
+                pending.requested_model.as_deref(),
+                pending.requested_effort.as_deref(),
+                &pending.target_summary,
+                &pending.reviewer_pane_id,
+                report_path,
+            );
+            self.deliver_or_queue_review_notification(
+                pending.review_id,
+                kind,
+                pending.parent_pane_id,
+                message,
+                0,
+            );
+        }
+
+        let live_deliveries = std::mem::take(&mut self.deferred_review_deliveries);
+        self.deferred_review_deliveries = live_deliveries
+            .into_iter()
+            .filter(|item| self.parse_pane_id(&item.parent_pane_id).is_some())
+            .collect();
+    }
+
+    fn evict_stale_review_deliveries(&mut self, review_id: &str, kind: ReviewDeliveryKind) {
+        self.deferred_review_deliveries
+            .retain(|item| !(item.review_id == review_id && item.kind == kind));
     }
 
     fn resolve_review_model_and_effort(
@@ -214,7 +408,18 @@ impl App {
         (model, effort)
     }
 
-    fn deliver_or_queue_review_notification(&mut self, parent_pane_id: String, message: String) {
+    fn deliver_or_queue_review_notification(
+        &mut self,
+        review_id: String,
+        kind: ReviewDeliveryKind,
+        parent_pane_id: String,
+        message: String,
+        retries: u8,
+    ) {
+        if kind.is_terminal() {
+            self.deferred_review_deliveries
+                .retain(|item| !(item.review_id == review_id && !item.kind.is_terminal()));
+        }
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&parent_pane_id) else {
             return;
         };
@@ -234,8 +439,11 @@ impl App {
             || terminal.managed_agent_launch_pending()
         {
             self.deferred_review_deliveries.push(PendingReviewDelivery {
+                review_id,
+                kind,
                 parent_pane_id,
                 message,
+                retries,
             });
             return;
         }
@@ -254,11 +462,21 @@ impl App {
             &message,
             None,
         ) {
-            tracing::warn!(
-                parent_pane_id = %parent_pane_id,
-                err = %err,
-                "failed to deliver review completion notification"
-            );
+            if err.contains("queue is full") && retries < MAX_DELIVERY_RETRIES {
+                self.deferred_review_deliveries.push(PendingReviewDelivery {
+                    review_id,
+                    kind,
+                    parent_pane_id,
+                    message,
+                    retries: retries + 1,
+                });
+            } else {
+                tracing::warn!(
+                    parent_pane_id = %parent_pane_id,
+                    err = %err,
+                    "failed to deliver review completion notification"
+                );
+            }
         }
     }
 
@@ -270,11 +488,51 @@ impl App {
         {
             return;
         }
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(parent_pane_id) else {
+            self.deferred_review_deliveries
+                .retain(|item| item.parent_pane_id != parent_pane_id);
+            return;
+        };
+        let Some(terminal_id) = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|ws| ws.terminal_id(pane_id))
+            .cloned()
+        else {
+            self.deferred_review_deliveries
+                .retain(|item| item.parent_pane_id != parent_pane_id);
+            return;
+        };
+        let Some(terminal) = self.state.terminals.get(&terminal_id) else {
+            self.deferred_review_deliveries
+                .retain(|item| item.parent_pane_id != parent_pane_id);
+            return;
+        };
+        if matches!(terminal.state, AgentState::Blocked | AgentState::Working)
+            || terminal.managed_agent_launch_pending()
+        {
+            return;
+        }
+        let Some(expected_agent) = terminal.effective_known_agent() else {
+            self.deferred_review_deliveries
+                .retain(|item| item.parent_pane_id != parent_pane_id);
+            return;
+        };
+        let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
+            self.deferred_review_deliveries
+                .retain(|item| item.parent_pane_id != parent_pane_id);
+            return;
+        };
+        if !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
+            return;
+        }
+
         let mut ready = Vec::new();
         let mut remaining = Vec::new();
         for item in std::mem::take(&mut self.deferred_review_deliveries) {
             if item.parent_pane_id == parent_pane_id {
-                ready.push(item.message);
+                ready.push(item);
             } else {
                 remaining.push(item);
             }
@@ -283,15 +541,43 @@ impl App {
         if ready.is_empty() {
             return;
         }
-        let combined = ready.join(" ; ");
-        self.deliver_or_queue_review_notification(parent_pane_id.to_owned(), combined);
+        let combined = ready
+            .iter()
+            .map(|item| item.message.as_str())
+            .collect::<Vec<_>>()
+            .join(" ; ");
+        let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
+            return;
+        };
+        if let Err(err) = super::agents::queue_agent_prompt_submission(
+            runtime,
+            Some(expected_agent),
+            &combined,
+            None,
+        ) {
+            if err.contains("queue is full") {
+                for mut item in ready {
+                    if item.retries < MAX_DELIVERY_RETRIES {
+                        item.retries += 1;
+                        self.deferred_review_deliveries.push(item);
+                    }
+                }
+            } else {
+                tracing::warn!(
+                    parent_pane_id = %parent_pane_id,
+                    err = %err,
+                    "failed to deliver queued review notifications"
+                );
+            }
+        }
     }
 }
 
 fn review_reports_dir() -> PathBuf {
     #[cfg(unix)]
     {
-        PathBuf::from("/tmp/herdr-reviews")
+        let uid = unsafe { libc::geteuid() };
+        PathBuf::from(format!("/tmp/herdr-reviews-{uid}"))
     }
     #[cfg(not(unix))]
     {
@@ -299,19 +585,81 @@ fn review_reports_dir() -> PathBuf {
     }
 }
 
+fn ensure_review_reports_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if !meta.file_type().is_dir() {
+                    return Err(std::io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "review reports path must be a real directory",
+                    ));
+                }
+                let uid = unsafe { libc::geteuid() };
+                if meta.uid() != uid {
+                    return Err(std::io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "review reports directory is owned by another user",
+                    ));
+                }
+                if meta.permissions().mode() & 0o077 != 0 {
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(dir)?;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+fn max_existing_review_seq(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let number = name.strip_prefix("review-")?.strip_suffix(".md")?;
+            number.parse::<u64>().ok()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 fn allocate_review_report(dir: &Path, next_seq: &mut u64) -> std::io::Result<(String, PathBuf)> {
-    std::fs::create_dir_all(dir)?;
+    ensure_review_reports_dir(dir)?;
     let mut seq = (*next_seq).max(1);
+    if seq == 1 {
+        seq = max_existing_review_seq(dir).saturating_add(1).max(1);
+    }
     loop {
         let review_id = format!("review-{seq}");
         let path = dir.join(format!("{review_id}.md"));
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(_) => {
-                *next_seq = seq + 1;
+                *next_seq = seq.saturating_add(1);
                 return Ok((review_id, path));
             }
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                seq += 1;
+                seq = seq.checked_add(1).ok_or_else(|| {
+                    std::io::Error::other("exhausted review report sequence numbers")
+                })?;
             }
             Err(err) => return Err(err),
         }
@@ -319,17 +667,41 @@ fn allocate_review_report(dir: &Path, next_seq: &mut u64) -> std::io::Result<(St
 }
 
 fn report_file_has_content(path: &Path) -> bool {
-    std::fs::read_to_string(path).is_ok_and(|content| !content.trim().is_empty())
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_REPORT_PEEK_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return false;
+    }
+    buf.iter().any(|byte| !byte.is_ascii_whitespace())
 }
 
-fn format_review_completion_message(
+fn remove_empty_placeholder(path: &Path) {
+    if !report_file_has_content(path) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn format_review_status_message(
     review_id: &str,
+    kind: ReviewDeliveryKind,
     harness: &str,
     model: Option<&str>,
     effort: Option<&str>,
     target_summary: &str,
     reviewer_pane_id: &str,
-    report_path: &Path,
+    report_path: Option<&Path>,
 ) -> String {
     let mut reviewer = harness.to_owned();
     let mut detail = Vec::new();
@@ -343,10 +715,22 @@ fn format_review_completion_message(
         reviewer.push_str(" / ");
         reviewer.push_str(&detail.join(" "));
     }
-    format!(
-        "[{review_id}] finished ({reviewer} · {target_summary} · pane {reviewer_pane_id}): {}",
-        report_path.display()
-    )
+    let status = match kind {
+        ReviewDeliveryKind::Finished => "finished",
+        ReviewDeliveryKind::Blocked => "blocked",
+        ReviewDeliveryKind::IdleWithoutReport => "idle without report",
+        ReviewDeliveryKind::ExitedWithoutReport => "exited without report",
+        ReviewDeliveryKind::ClosedWithoutReport => "closed without report",
+    };
+    match report_path {
+        Some(path) => format!(
+            "[{review_id}] {status} ({reviewer} · {target_summary} · pane {reviewer_pane_id}): {}",
+            path.display()
+        ),
+        None => format!(
+            "[{review_id}] {status} ({reviewer} · {target_summary} · pane {reviewer_pane_id})"
+        ),
+    }
 }
 
 fn single_line(text: &str) -> bool {
@@ -398,16 +782,23 @@ fn review_launch(
     validate_review_params(params)?;
 
     let (scope, target_md, target_plain) = match &params.target {
-        ReviewTarget::Branch { branch, base } => (
-            branch.as_str(),
-            format!("branch `{branch}` vs `{base}`"),
-            format!("branch {branch} vs {base}"),
-        ),
-        ReviewTarget::Commit { commit } => (
-            commit.as_str(),
-            format!("commit `{commit}`"),
-            format!("commit {commit}"),
-        ),
+        ReviewTarget::Branch { branch, base } => {
+            let branch = branch.trim();
+            let base = base.trim();
+            (
+                branch,
+                format!("branch `{branch}` vs `{base}`"),
+                format!("branch {branch} vs {base}"),
+            )
+        }
+        ReviewTarget::Commit { commit } => {
+            let commit = commit.trim();
+            (
+                commit,
+                format!("commit `{commit}`"),
+                format!("commit {commit}"),
+            )
+        }
         ReviewTarget::Uncommitted => (
             "uncommitted",
             "uncommitted changes".into(),
@@ -424,7 +815,7 @@ fn review_launch(
         params.worktree,
         report_path.display()
     );
-    if let Some(env) = &params.env {
+    if let Some(env) = params.env.as_deref().map(str::trim) {
         prompt.push_str(&format!("**Env:** {env}\n"));
     }
     prompt.push_str("\n**Intent & Constraints:**\n");
@@ -438,13 +829,6 @@ fn review_launch(
         Agent::Codex => {
             argv.push("--dangerously-bypass-approvals-and-sandbox".into());
             argv.push("--dangerously-bypass-hook-trust".into());
-            argv.extend([
-                "-c".into(),
-                format!(
-                    "projects.{}.trust_level=\"trusted\"",
-                    toml_basic_string(&params.worktree)
-                ),
-            ]);
         }
         Agent::Claude => {
             argv.push("--dangerously-skip-permissions".into());
@@ -465,12 +849,15 @@ fn review_launch(
         }
         _ => {}
     }
-    if let Some(model) = &params.model {
+    if let Some(model) = params.model.as_deref().map(str::trim) {
         argv.push(format!("--model={model}"));
     }
-    if let Some(effort) = &params.effort {
+    if let Some(effort) = params.effort.as_deref().map(str::trim) {
         if kind == Agent::Codex {
-            argv.extend(["-c".into(), format!("model_reasoning_effort={effort:?}")]);
+            argv.extend([
+                "-c".into(),
+                format!("model_reasoning_effort={}", toml_basic_string(effort)),
+            ]);
         } else {
             argv.push(format!("--effort={effort}"));
         }
@@ -478,6 +865,10 @@ fn review_launch(
     if kind == Agent::Antigravity {
         argv.push(format!("--prompt-interactive={prompt}"));
     } else {
+        // Terminate option parsing before the positional prompt so variadic flags
+        // like Claude's `--add-dir <directories...>` never swallow the prompt when
+        // `--model` and `--effort` are omitted.
+        argv.push("--".into());
         argv.push(prompt);
     }
     Ok((format!("Review · {scope}"), target_plain, argv))
@@ -490,168 +881,59 @@ mod tests {
     use crate::config::Config;
     use crate::workspace::Workspace;
 
-    #[test]
-    fn review_launch_passes_automode_flags_and_report_file_to_native_harnesses() {
-        let mut params = AgentHandoffReviewParams {
-            parent_pane_id: Some("w1:p1".into()),
-            workspace_id: "w1".into(),
-            worktree: "/work trees/feature".into(),
-            target: ReviewTarget::Branch {
-                branch: "feature".into(),
-                base: "master".into(),
-            },
-            kind: "codex".into(),
-            model: Some("chosen-model".into()),
-            effort: Some("high".into()),
-            env: Some("uv run".into()),
-            intent: vec!["Improve caching".into(), "Keep the API stable".into()],
-        };
-        let report_path = Path::new("/tmp/herdr-reviews/review-1.md");
-        let expected = "\n\n**Review ID:** `review-1`\n**Target:** `/work trees/feature`, branch `feature` vs `master`\n**Report file:** `/tmp/herdr-reviews/review-1.md`\n**Env:** uv run\n\n**Intent & Constraints:**\n- Improve caching\n- Keep the API stable\n";
-
-        let (label, target_plain, codex) =
-            review_launch(Agent::Codex, &params, "review-1", report_path).unwrap();
-        assert_eq!(label, "Review · feature");
-        assert_eq!(target_plain, "branch feature vs master");
-        assert_eq!(
-            codex,
-            [
-                "codex",
-                "--dangerously-bypass-approvals-and-sandbox",
-                "--dangerously-bypass-hook-trust",
-                "-c",
-                "projects.\"/work trees/feature\".trust_level=\"trusted\"",
-                "--model=chosen-model",
-                "-c",
-                "model_reasoning_effort=\"high\"",
-                &format!("$nstack:review{expected}"),
-            ]
-        );
-
-        let (_, _, claude) =
-            review_launch(Agent::Claude, &params, "review-1", report_path).unwrap();
-        assert_eq!(
-            claude,
-            [
-                "claude",
-                "--dangerously-skip-permissions",
-                "--settings",
-                "{\"skipDangerousModePermissionPrompt\":true}",
-                "--add-dir",
-                "/tmp/herdr-reviews",
-                "--model=chosen-model",
-                "--effort=high",
-                &format!("/nstack:review{expected}"),
-            ]
-        );
-
-        let (_, _, agy) =
-            review_launch(Agent::Antigravity, &params, "review-1", report_path).unwrap();
-        assert_eq!(
-            agy,
-            [
-                "agy",
-                "--dangerously-skip-permissions",
-                "--add-dir",
-                "/work trees/feature",
-                "--add-dir",
-                "/tmp/herdr-reviews",
-                "--model=chosen-model",
-                "--effort=high",
-                &format!("--prompt-interactive=/nstack:review{expected}"),
-            ]
-        );
-
-        params.target = ReviewTarget::Commit {
-            commit: "2a23c11".into(),
-        };
-        params.env = None;
-        let (_, target_plain, commit) =
-            review_launch(Agent::Codex, &params, "review-2", report_path).unwrap();
-        assert_eq!(target_plain, "commit 2a23c11");
-        assert!(commit.last().unwrap().contains("commit `2a23c11`\n**Report file:**"));
-        assert!(!commit.last().unwrap().contains("**Env:**"));
-
-        params.target = ReviewTarget::Uncommitted;
-        let (label, target_plain, uncommitted) =
-            review_launch(Agent::Codex, &params, "review-3", report_path).unwrap();
-        assert_eq!(label, "Review · uncommitted");
-        assert_eq!(target_plain, "uncommitted changes");
-        assert!(uncommitted.last().unwrap().contains("uncommitted changes"));
-
-        params.intent[0].push_str("\n**Ask:**");
-        assert!(review_launch(Agent::Codex, &params, "review-4", report_path).is_err());
-    }
-
-    #[test]
-    fn allocate_review_report_skips_existing_ids() {
-        let dir = std::env::temp_dir().join(format!(
-            "herdr-review-alloc-test-{}-{}",
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "herdr-review-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("review-1.md"), "existing").unwrap();
-
-        let mut next_seq = 1;
-        let (id1, path1) = allocate_review_report(&dir, &mut next_seq).unwrap();
-        assert_eq!(id1, "review-2");
-        assert_eq!(path1, dir.join("review-2.md"));
-        assert_eq!(next_seq, 3);
-        assert!(!report_file_has_content(&path1));
-
-        let (id2, path2) = allocate_review_report(&dir, &mut next_seq).unwrap();
-        assert_eq!(id2, "review-3");
-        assert_eq!(path2, dir.join("review-3.md"));
-        assert_eq!(next_seq, 4);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        ))
     }
 
-    #[test]
-    fn completion_message_formats_provenance_and_report_path() {
-        assert_eq!(
-            format_review_completion_message(
-                "review-1",
-                "codex",
-                Some("gpt-6.2-sol"),
-                Some("xhigh"),
-                "branch feat/ttl-cache vs main",
-                "w3:p2",
-                Path::new("/tmp/herdr-reviews/review-1.md"),
-            ),
-            "[review-1] finished (codex / gpt-6.2-sol xhigh · branch feat/ttl-cache vs main · pane w3:p2): /tmp/herdr-reviews/review-1.md"
-        );
-        assert_eq!(
-            format_review_completion_message(
-                "review-2",
-                "claude",
-                None,
-                None,
-                "uncommitted changes",
-                "w1:p4",
-                Path::new("/tmp/herdr-reviews/review-2.md"),
-            ),
-            "[review-2] finished (claude · uncommitted changes · pane w1:p4): /tmp/herdr-reviews/review-2.md"
-        );
+    fn empty_presentation() -> crate::terminal::EffectivePresentation {
+        crate::terminal::EffectivePresentation {
+            title: None,
+            display_agent: None,
+            state_labels: std::collections::HashMap::new(),
+        }
     }
 
-    #[tokio::test]
-    async fn review_completion_waits_for_nonempty_report_and_defers_while_parent_is_blocked() {
-        let dir = std::env::temp_dir().join(format!(
-            "herdr-review-deliver-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let mut next_seq = 1;
-        let (review_id, report_path) = allocate_review_report(&dir, &mut next_seq).unwrap();
+    fn make_update(
+        pane_id: crate::layout::PaneId,
+        previous_state: AgentState,
+        state: AgentState,
+        agent_released: bool,
+    ) -> PaneStateUpdate {
+        PaneStateUpdate {
+            pane_id,
+            ws_idx: 0,
+            previous_agent_label: Some("codex".into()),
+            previous_known_agent: Some(Agent::Codex),
+            previous_state,
+            previous_seen: false,
+            previous_presentation: empty_presentation(),
+            agent_label: Some("codex".into()),
+            known_agent: Some(Agent::Codex),
+            state,
+            seen: false,
+            presentation: empty_presentation(),
+            agent_name_changed: false,
+            agent_released,
+            agent_release_status: None,
+            suppress_completion: false,
+        }
+    }
 
+    fn test_app_with_parent_runtime(
+    ) -> (
+        App,
+        crate::layout::PaneId,
+        String,
+        crate::terminal::TerminalId,
+        tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    ) {
         let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(
             &Config::default(),
@@ -668,104 +950,531 @@ mod tests {
 
         let parent_pane = app.state.workspaces[0].tabs[0].root_pane;
         let parent_public_id = app.public_pane_id(0, parent_pane).unwrap();
-        let parent_tid = app.state.workspaces[0].terminal_id(parent_pane).unwrap().clone();
+        let parent_tid = app.state.workspaces[0]
+            .terminal_id(parent_pane)
+            .unwrap()
+            .clone();
         {
             let parent_terminal = app.state.terminals.get_mut(&parent_tid).unwrap();
             parent_terminal.detected_agent = Some(Agent::Antigravity);
-            parent_terminal.state = AgentState::Blocked;
+            parent_terminal.state = AgentState::Idle;
         }
-        let (runtime, mut parent_rx) =
+        let (runtime, parent_rx) =
             crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
-                80, 24, 0, b"", 2,
+                80, 24, 0, b"", 16,
             );
         app.terminal_runtimes.insert(parent_tid.clone(), runtime);
+        (app, parent_pane, parent_public_id, parent_tid, parent_rx)
+    }
 
-        let reviewer_pane = crate::layout::PaneId::alloc();
-        app.pending_review_reports.insert(
-            reviewer_pane,
-            PendingReviewReport {
-                review_id: review_id.clone(),
-                parent_pane_id: parent_public_id.clone(),
-                reviewer_pane_id: "w1:p2".into(),
-                harness_label: "codex".into(),
-                requested_model: Some("gpt-6.2-sol".into()),
-                requested_effort: Some("xhigh".into()),
-                target_summary: "branch feat/demo vs main".into(),
-                report_path: report_path.clone(),
+    async fn recv_submitted(
+        rx: &mut tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    ) -> String {
+        let text = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("submission text should arrive before timeout")
+            .expect("submission text should reach parent runtime");
+        let enter = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("submission enter should arrive before timeout")
+            .expect("submission enter should reach parent runtime");
+        assert_eq!(enter, bytes::Bytes::from_static(b"\r"));
+        String::from_utf8(text.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn review_launch_passes_automode_flags_and_report_file_to_native_harnesses() {
+        let mut params = AgentHandoffReviewParams {
+            parent_pane_id: Some("w1:p1".into()),
+            workspace_id: "w1".into(),
+            worktree: "/work trees/feature".into(),
+            target: ReviewTarget::Branch {
+                branch: "feature".into(),
+                base: "master".into(),
             },
+            kind: "codex".into(),
+            model: Some("  chosen-model  ".into()),
+            effort: Some(" high ".into()),
+            env: Some(" uv run ".into()),
+            intent: vec!["Improve caching".into(), "Keep the API stable".into()],
+        };
+        let report_path = Path::new("/tmp/herdr-reviews-501/review-1.md");
+        let expected = "\n\n**Review ID:** `review-1`\n**Target:** `/work trees/feature`, branch `feature` vs `master`\n**Report file:** `/tmp/herdr-reviews-501/review-1.md`\n**Env:** uv run\n\n**Intent & Constraints:**\n- Improve caching\n- Keep the API stable\n";
+
+        let (label, target_plain, codex) =
+            review_launch(Agent::Codex, &params, "review-1", report_path).unwrap();
+        assert_eq!(label, "Review · feature");
+        assert_eq!(target_plain, "branch feature vs master");
+        assert_eq!(
+            codex,
+            [
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--dangerously-bypass-hook-trust",
+                "--model=chosen-model",
+                "-c",
+                "model_reasoning_effort=\"high\"",
+                "--",
+                &format!("$nstack:review{expected}"),
+            ]
         );
 
-        let empty_presentation = || crate::terminal::EffectivePresentation {
-            title: None,
-            display_agent: None,
-            state_labels: std::collections::HashMap::new(),
-        };
-        let idle_update = |pane_id| PaneStateUpdate {
-            pane_id,
-            ws_idx: 0,
-            previous_agent_label: Some("codex".into()),
-            previous_known_agent: Some(Agent::Codex),
-            previous_state: AgentState::Working,
-            previous_seen: false,
-            previous_presentation: empty_presentation(),
-            agent_label: Some("codex".into()),
-            known_agent: Some(Agent::Codex),
-            state: AgentState::Idle,
-            seen: false,
-            presentation: empty_presentation(),
-            agent_name_changed: false,
-            agent_released: false,
-            agent_release_status: None,
-            suppress_completion: false,
-        };
+        let (_, _, claude) =
+            review_launch(Agent::Claude, &params, "review-1", report_path).unwrap();
+        assert_eq!(
+            claude,
+            [
+                "claude",
+                "--dangerously-skip-permissions",
+                "--settings",
+                "{\"skipDangerousModePermissionPrompt\":true}",
+                "--add-dir",
+                "/tmp/herdr-reviews-501",
+                "--model=chosen-model",
+                "--effort=high",
+                "--",
+                &format!("/nstack:review{expected}"),
+            ]
+        );
 
-        // Empty report file: do not deliver or clear pending review yet.
-        app.handle_review_pane_state_update(&idle_update(reviewer_pane));
-        assert!(app.pending_review_reports.contains_key(&reviewer_pane));
+        // When model and effort are omitted, `--` still separates `--add-dir` from the prompt.
+        let mut bare_claude = params.clone();
+        bare_claude.model = None;
+        bare_claude.effort = None;
+        let (_, _, claude_default) =
+            review_launch(Agent::Claude, &bare_claude, "review-1", report_path).unwrap();
+        assert_eq!(
+            claude_default[claude_default.len() - 3..claude_default.len() - 1],
+            ["/tmp/herdr-reviews-501", "--"]
+        );
+
+        let (_, _, agy) =
+            review_launch(Agent::Antigravity, &params, "review-1", report_path).unwrap();
+        assert_eq!(
+            agy,
+            [
+                "agy",
+                "--dangerously-skip-permissions",
+                "--add-dir",
+                "/work trees/feature",
+                "--add-dir",
+                "/tmp/herdr-reviews-501",
+                "--model=chosen-model",
+                "--effort=high",
+                &format!("--prompt-interactive=/nstack:review{expected}"),
+            ]
+        );
+
+        params.target = ReviewTarget::Commit {
+            commit: "2a23c11".into(),
+        };
+        params.env = None;
+        let (_, target_plain, commit) =
+            review_launch(Agent::Codex, &params, "review-2", report_path).unwrap();
+        assert_eq!(target_plain, "commit 2a23c11");
+        assert!(commit
+            .last()
+            .unwrap()
+            .contains("commit `2a23c11`\n**Report file:**"));
+        assert!(!commit.last().unwrap().contains("**Env:**"));
+
+        params.target = ReviewTarget::Uncommitted;
+        let (label, target_plain, uncommitted) =
+            review_launch(Agent::Codex, &params, "review-3", report_path).unwrap();
+        assert_eq!(label, "Review · uncommitted");
+        assert_eq!(target_plain, "uncommitted changes");
+        assert!(uncommitted.last().unwrap().contains("uncommitted changes"));
+
+        params.intent[0].push_str("\n**Ask:**");
+        assert!(review_launch(Agent::Codex, &params, "review-4", report_path).is_err());
+    }
+
+    #[test]
+    fn fuzz_validate_and_launch_adversarial_inputs() {
+        let report_path = Path::new("/tmp/herdr-reviews-501/review-1.md");
+
+        // Control chars and empty/whitespace strings must always be rejected.
+        let bad_strings = [
+            "",
+            "   ",
+            "\t",
+            "line1\nline2",
+            "line1\rline2",
+            "nul\0byte",
+            "ansi\x1b[31mred",
+            "bell\x07",
+        ];
+        for bad in bad_strings {
+            let base_params = AgentHandoffReviewParams {
+                parent_pane_id: Some("w1:p1".into()),
+                workspace_id: "w1".into(),
+                worktree: "/tmp/wt".into(),
+                target: ReviewTarget::Uncommitted,
+                kind: "codex".into(),
+                model: None,
+                effort: None,
+                env: None,
+                intent: vec!["Intent one".into(), "Intent two".into()],
+            };
+
+            let mut p = base_params.clone();
+            p.worktree = bad.into();
+            assert!(validate_review_params(&p).is_err(), "worktree={bad:?}");
+
+            let mut p = base_params.clone();
+            p.model = Some(bad.into());
+            assert!(validate_review_params(&p).is_err(), "model={bad:?}");
+
+            let mut p = base_params.clone();
+            p.effort = Some(bad.into());
+            assert!(validate_review_params(&p).is_err(), "effort={bad:?}");
+
+            let mut p = base_params.clone();
+            p.env = Some(bad.into());
+            assert!(validate_review_params(&p).is_err(), "env={bad:?}");
+
+            let mut p = base_params.clone();
+            p.intent[1] = bad.into();
+            assert!(validate_review_params(&p).is_err(), "intent={bad:?}");
+
+            let mut p = base_params.clone();
+            p.target = ReviewTarget::Branch {
+                branch: bad.into(),
+                base: "main".into(),
+            };
+            assert!(validate_review_params(&p).is_err(), "branch={bad:?}");
+
+            let mut p = base_params.clone();
+            p.target = ReviewTarget::Commit { commit: bad.into() };
+            assert!(validate_review_params(&p).is_err(), "commit={bad:?}");
+        }
+
+        // Intent count boundaries: 0, 1, and 6 rejected; 2..=5 accepted.
+        for count in 0..=7 {
+            let p = AgentHandoffReviewParams {
+                parent_pane_id: None,
+                workspace_id: "w1".into(),
+                worktree: "/tmp/wt".into(),
+                target: ReviewTarget::Uncommitted,
+                kind: "codex".into(),
+                model: None,
+                effort: None,
+                env: None,
+                intent: (0..count).map(|i| format!("intent {i}")).collect(),
+            };
+            assert_eq!(
+                validate_review_params(&p).is_ok(),
+                (2..=5).contains(&count),
+                "count={count}"
+            );
+        }
+
+        // Tricky paths, quotes, backslashes, shell metachars, Unicode, leading dashes.
+        let weird_values = [
+            "/tmp/has \"quotes\" and \\backslash\\ and 'single'",
+            "/tmp/$(whoami); rm -rf /; `id`",
+            "/tmp/unicode-日本語-🚀-dir",
+            "/tmp/a.b.c/d..e",
+        ];
+        for worktree in weird_values {
+            let p = AgentHandoffReviewParams {
+                parent_pane_id: Some("w1:p1".into()),
+                workspace_id: "w1".into(),
+                worktree: worktree.into(),
+                target: ReviewTarget::Branch {
+                    branch: "feat/$(echo pwned)".into(),
+                    base: "origin/main".into(),
+                },
+                kind: "codex".into(),
+                model: Some("--weird-model".into()),
+                effort: Some("high\"quote".into()),
+                env: Some("uv run -- 'foo bar'".into()),
+                intent: vec![
+                    "Fix `backticks` and $vars".into(),
+                    "Keep \"quotes\" & 'apostrophes'".into(),
+                ],
+            };
+            for kind in [Agent::Codex, Agent::Claude, Agent::Antigravity] {
+                let (label, target_plain, argv) =
+                    review_launch(kind, &p, "review-99", report_path).unwrap();
+                assert!(!label.contains('\n'));
+                assert!(!target_plain.contains('\n'));
+                // Model flag must always stay bound with '=' rather than splitting into a bare flag.
+                assert!(argv.iter().any(|arg| arg == "--model=--weird-model"));
+                if kind == Agent::Codex {
+                    // Never pass a worktree path through Codex's `-c` dotted-key parser
+                    // (paths containing `.` like `.worktrees` crash Codex on startup).
+                    assert!(
+                        !argv.iter().any(|arg| arg.starts_with("projects.")),
+                        "codex must not pass worktree via -c projects.*: {argv:?}"
+                    );
+
+                    let effort_arg = argv
+                        .iter()
+                        .find(|arg| arg.starts_with("model_reasoning_effort="))
+                        .expect("codex effort override present");
+                    let parsed_effort: toml::Value = toml::from_str(effort_arg)
+                        .unwrap_or_else(|err| panic!("invalid TOML {effort_arg}: {err}"));
+                    assert_eq!(parsed_effort["model_reasoning_effort"], "high\"quote".into());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn allocate_review_report_jumps_past_gaps_and_rejects_symlinks_and_files() {
+        let dir = unique_temp_dir("alloc");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("review-1.md"), "existing").unwrap();
+        std::fs::write(dir.join("review-500.md"), "existing").unwrap();
+        std::fs::write(dir.join("notes.txt"), "ignore me").unwrap();
+
+        let mut next_seq = 1;
+        let (id1, path1) = allocate_review_report(&dir, &mut next_seq).unwrap();
+        assert_eq!(id1, "review-501");
+        assert_eq!(path1, dir.join("review-501.md"));
+        assert_eq!(next_seq, 502);
+        assert!(!report_file_has_content(&path1));
+
+        // Whitespace-only file still counts as empty; actual content counts as non-empty.
+        std::fs::write(&path1, "   \n\t  \r\n").unwrap();
+        assert!(!report_file_has_content(&path1));
+        std::fs::write(&path1, "No findings.\n").unwrap();
+        assert!(report_file_has_content(&path1));
+
+        // Huge file (>MAX_REPORT_PEEK_BYTES) is handled cleanly without full read.
+        let mut big = " ".repeat(100);
+        big.push_str(&"x".repeat(64 * 1024));
+        std::fs::write(&path1, &big).unwrap();
+        assert!(report_file_has_content(&path1));
+
+        // Directory at report path must never count as content.
+        assert!(!report_file_has_content(&dir));
+
+        let (id2, path2) = allocate_review_report(&dir, &mut next_seq).unwrap();
+        assert_eq!(id2, "review-502");
+        assert_eq!(path2, dir.join("review-502.md"));
+
+        // A regular file where the reports directory should be must fail cleanly.
+        let blocking_file = unique_temp_dir("blocking-file");
+        std::fs::write(&blocking_file, "not a dir").unwrap();
+        let mut seq = 1;
+        assert!(allocate_review_report(&blocking_file, &mut seq).is_err());
+        let _ = std::fs::remove_file(&blocking_file);
+
+        // On Unix, a symlink at the reports directory path must be rejected.
+        #[cfg(unix)]
+        {
+            let target = unique_temp_dir("symlink-target");
+            let link = unique_temp_dir("symlink-dir");
+            std::fs::create_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let mut seq = 1;
+            let err = allocate_review_report(&link, &mut seq).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+            let _ = std::fs::remove_file(&link);
+            let _ = std::fs::remove_dir_all(&target);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completion_message_formats_all_lifecycle_states() {
+        assert_eq!(
+            format_review_status_message(
+                "review-1",
+                ReviewDeliveryKind::Finished,
+                "codex",
+                Some("gpt-6.2-sol"),
+                Some("xhigh"),
+                "branch feat/ttl-cache vs main",
+                "w3:p2",
+                Some(Path::new("/tmp/herdr-reviews-501/review-1.md")),
+            ),
+            "[review-1] finished (codex / gpt-6.2-sol xhigh · branch feat/ttl-cache vs main · pane w3:p2): /tmp/herdr-reviews-501/review-1.md"
+        );
+        assert_eq!(
+            format_review_status_message(
+                "review-2",
+                ReviewDeliveryKind::Blocked,
+                "claude",
+                None,
+                None,
+                "uncommitted changes",
+                "w1:p4",
+                None,
+            ),
+            "[review-2] blocked (claude · uncommitted changes · pane w1:p4)"
+        );
+        assert_eq!(
+            format_review_status_message(
+                "review-3",
+                ReviewDeliveryKind::ExitedWithoutReport,
+                "agy",
+                Some("neon"),
+                Some("high"),
+                "commit abc1234",
+                "w1:p5",
+                None,
+            ),
+            "[review-3] exited without report (agy / neon high · commit abc1234 · pane w1:p5)"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_lifecycle_handles_blocked_eviction_empty_idle_crash_close_and_parallel_merge() {
+        let dir = unique_temp_dir("lifecycle");
+        let mut next_seq = 1;
+        let (id1, path1) = allocate_review_report(&dir, &mut next_seq).unwrap();
+        let (id2, path2) = allocate_review_report(&dir, &mut next_seq).unwrap();
+        let (id3, path3) = allocate_review_report(&dir, &mut next_seq).unwrap();
+        let (id4, path4) = allocate_review_report(&dir, &mut next_seq).unwrap();
+
+        let (mut app, parent_pane, parent_public_id, parent_tid, mut parent_rx) =
+            test_app_with_parent_runtime();
+
+        // Start with parent Blocked so we can test deferral + stale-Blocked eviction.
+        app.state.terminals.get_mut(&parent_tid).unwrap().state = AgentState::Blocked;
+
+        let r1 = crate::layout::PaneId::alloc();
+        let r2 = crate::layout::PaneId::alloc();
+        let r3 = crate::layout::PaneId::alloc();
+        let r4 = crate::layout::PaneId::alloc();
+        for (pane, id, path, label) in [
+            (r1, id1.clone(), path1.clone(), "w1:p2"),
+            (r2, id2.clone(), path2.clone(), "w1:p3"),
+            (r3, id3.clone(), path3.clone(), "w1:p4"),
+            (r4, id4.clone(), path4.clone(), "w1:p5"),
+        ] {
+            app.pending_review_reports.insert(
+                pane,
+                PendingReviewReport {
+                    review_id: id,
+                    parent_pane_id: parent_public_id.clone(),
+                    reviewer_pane_id: label.into(),
+                    harness_label: "codex".into(),
+                    requested_model: Some("gpt-6.2-sol".into()),
+                    requested_effort: Some("xhigh".into()),
+                    target_summary: "branch feat/demo vs main".into(),
+                    report_path: path,
+                    notified_blocked: false,
+                    notified_idle_without_report: false,
+                },
+            );
+        }
+
+        // 1. Startup Unknown -> Idle with empty file must NOT fire any alert.
+        app.handle_review_pane_state_update(&make_update(
+            r1,
+            AgentState::Unknown,
+            AgentState::Idle,
+            false,
+        ));
         assert!(app.deferred_review_deliveries.is_empty());
-        assert!(parent_rx.try_recv().is_err());
 
-        // Write report file and go idle: parent is Blocked, so queue delivery and clear pending review.
-        std::fs::write(&report_path, "[P1] Fix bug — a.py:1\n").unwrap();
-        app.handle_review_pane_state_update(&idle_update(reviewer_pane));
-        assert!(!app.pending_review_reports.contains_key(&reviewer_pane));
+        // 2. r1 hits Blocked while parent is Blocked -> queues Blocked alert once,
+        //    then r1 returns to Working -> stale Blocked alert is evicted!
+        app.handle_review_pane_state_update(&make_update(
+            r1,
+            AgentState::Working,
+            AgentState::Blocked,
+            false,
+        ));
         assert_eq!(app.deferred_review_deliveries.len(), 1);
-        assert!(parent_rx.try_recv().is_err());
-        let expected_msg = format!(
-            "[review-1] finished (codex / gpt-6.2-sol xhigh · branch feat/demo vs main · pane w1:p2): {}",
-            report_path.display()
+        assert_eq!(app.deferred_review_deliveries[0].kind, ReviewDeliveryKind::Blocked);
+        app.handle_review_pane_state_update(&make_update(
+            r1,
+            AgentState::Blocked,
+            AgentState::Working,
+            false,
+        ));
+        assert!(app.deferred_review_deliveries.is_empty());
+
+        // 3. r1 finishes turn Working -> Idle with empty file -> queues IdleWithoutReport once
+        //    and keeps r1 pending; then file is written + Idle -> evicts IdleWithoutReport and queues Finished!
+        app.handle_review_pane_state_update(&make_update(
+            r1,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        assert!(app.pending_review_reports.contains_key(&r1));
+        assert_eq!(app.deferred_review_deliveries.len(), 1);
+        assert_eq!(
+            app.deferred_review_deliveries[0].kind,
+            ReviewDeliveryKind::IdleWithoutReport
         );
-        assert_eq!(app.deferred_review_deliveries[0].parent_pane_id, parent_public_id);
-        assert_eq!(app.deferred_review_deliveries[0].message, expected_msg);
-
-        // Second idle on reviewer does not duplicate delivery.
-        app.handle_review_pane_state_update(&idle_update(reviewer_pane));
+        std::fs::write(&path1, "[P1] Real bug — a.py:1\n").unwrap();
+        app.handle_review_pane_state_update(&make_update(
+            r1,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        assert!(!app.pending_review_reports.contains_key(&r1));
         assert_eq!(app.deferred_review_deliveries.len(), 1);
+        assert_eq!(
+            app.deferred_review_deliveries[0].kind,
+            ReviewDeliveryKind::Finished
+        );
 
-        // Parent becomes Idle: deferred queue drains and submits the 1-line notification to parent PTY.
+        // 4. r2 crashes/exits without writing report -> empty placeholder deleted, ExitedWithoutReport queued.
+        assert!(path2.exists());
+        app.handle_review_pane_state_update(&make_update(
+            r2,
+            AgentState::Working,
+            AgentState::Idle,
+            true,
+        ));
+        assert!(!app.pending_review_reports.contains_key(&r2));
+        assert!(!path2.exists(), "empty placeholder should be removed on exit");
+        assert_eq!(app.deferred_review_deliveries.len(), 2);
+
+        // 5. r3 writes report and exits immediately -> delivers Finished (not ExitedWithoutReport).
+        std::fs::write(&path3, "No findings.\n").unwrap();
+        app.handle_review_pane_state_update(&make_update(
+            r3,
+            AgentState::Working,
+            AgentState::Idle,
+            true,
+        ));
+        assert!(!app.pending_review_reports.contains_key(&r3));
+        assert!(path3.exists());
+        assert_eq!(app.deferred_review_deliveries.len(), 3);
+
+        // 6. r4 tab is manually closed without ever writing -> prune_closed_review_state cleans placeholder & queues ClosedWithoutReport.
+        assert!(path4.exists());
+        app.prune_closed_review_state();
+        assert!(!app.pending_review_reports.contains_key(&r4));
+        assert!(!path4.exists());
+        assert_eq!(app.deferred_review_deliveries.len(), 4);
+
+        // 7. Parent becomes Idle -> all 4 notifications flush combined into one single-line prompt.
         app.state.terminals.get_mut(&parent_tid).unwrap().state = AgentState::Idle;
-        app.handle_review_pane_state_update(&idle_update(parent_pane));
+        app.handle_review_pane_state_update(&make_update(
+            parent_pane,
+            AgentState::Blocked,
+            AgentState::Idle,
+            false,
+        ));
         assert!(app.deferred_review_deliveries.is_empty());
-        let delivered_text = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            parent_rx.recv(),
-        )
-        .await
-        .expect("review completion text should arrive before timeout")
-        .expect("review completion text should reach parent runtime");
-        let delivered_enter = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            parent_rx.recv(),
-        )
-        .await
-        .expect("review completion enter should arrive before timeout")
-        .expect("review completion submit enter should reach parent runtime");
-        assert_eq!(delivered_text, bytes::Bytes::from(expected_msg));
-        assert_eq!(delivered_enter, bytes::Bytes::from_static(b"\r"));
+        let delivered = recv_submitted(&mut parent_rx).await;
+        assert!(!delivered.contains('\n'));
+        assert!(delivered.contains("[review-1] finished"));
+        assert!(delivered.contains("[review-2] exited without report"));
+        assert!(delivered.contains("[review-3] finished"));
+        assert!(delivered.contains("[review-4] closed without report"));
 
-        // Plain shell parent (no detected agent) is never written to.
+        // 8. Plain shell parent (no detected agent) is never written to.
         app.state.terminals.get_mut(&parent_tid).unwrap().detected_agent = None;
-        app.deliver_or_queue_review_notification(parent_public_id, "should not send".into());
+        app.deliver_or_queue_review_notification(
+            "review-9".into(),
+            ReviewDeliveryKind::Finished,
+            parent_public_id,
+            "should not send".into(),
+            0,
+        );
         assert!(parent_rx.try_recv().is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
