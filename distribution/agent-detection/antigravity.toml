@@ -1,7 +1,7 @@
 id = "agy"
-version = "2026.12.28.1"
+version = "2026.12.29.1"
 min_engine_version = 1
-updated_at = "2026-12-28T00:00:00Z"
+updated_at = "2026-12-29T00:00:00Z"
 aliases = ["antigravity", "antigravity-cli"]
 
 # Evidence: Antigravity CLI 1.6.4 live pane reads, plus 1.2.17 and reporter
@@ -80,6 +80,9 @@ priority = 100
 region = "bottom_non_empty_lines(12)"
 visible_working = true
 line_regex = ['^\s*[\u2801-\u28FF]+\s+\S']
+# A spinner left in recent output must not override the current idle footer.
+# Active background tasks and subagents still match the rules below.
+not = [{ regex = ['(?m)^\s*─{3,}[ \t]*\r?\n[ \t]*\? for shortcuts\b[^\n]*\s*\z'] }]
 
 [[rules]]
 id = "background_subagents_working"

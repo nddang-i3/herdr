@@ -8,6 +8,8 @@ use crate::app::actions::PaneStateUpdate;
 use crate::app::App;
 use crate::detect::{Agent, AgentState};
 use crate::events::AppEvent;
+use crate::layout::PaneId;
+use crate::terminal::{TerminalId, TerminalRuntime, TerminalState};
 
 use super::responses::encode_error;
 
@@ -15,11 +17,37 @@ const REPORT_READ_CHUNK_BYTES: usize = 8 * 1024;
 const MAX_REPORT_SCAN_BYTES: u64 = 1024 * 1024;
 const MAX_DELIVERY_RETRIES: u8 = 3;
 const REVIEW_DELIVERY_RETRY_DELAY: Duration = Duration::from_millis(250);
+const REVIEW_RECHECK_DELAY: Duration = Duration::from_secs(1);
+
+// Pin the caller when the review starts. A pane may return to a shell or
+// host another conversation (even with the same harness) before it ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReviewParent {
+    pane_id: String,
+    terminal_id: TerminalId,
+    agent: Agent,
+    pid: Option<u32>,
+    session: Option<crate::agent_resume::AgentSessionRef>,
+}
+
+fn parent_process(_terminal: &TerminalState, runtime: &TerminalRuntime) -> Option<(Agent, u32)> {
+    #[cfg(test)]
+    if runtime.child_pid().is_none() {
+        return _terminal.effective_known_agent().map(|agent| (agent, 0));
+    }
+    super::super::agents::live_runtime_agent(runtime)
+}
+
+#[derive(Debug, Clone)]
+struct IdleReportCheck {
+    task: tokio::task::Id,
+    notify_if_empty: bool,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingReviewReport {
     pub(crate) review_id: String,
-    pub(crate) parent_pane_id: String,
+    parent: ReviewParent,
     pub(crate) reviewer_pane_id: String,
     pub(crate) harness_label: String,
     pub(crate) requested_model: Option<String>,
@@ -29,6 +57,7 @@ pub(crate) struct PendingReviewReport {
     pub(crate) keep_open: bool,
     pub(crate) notified_blocked: bool,
     pub(crate) notified_idle_without_report: bool,
+    idle_check: Option<IdleReportCheck>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +95,7 @@ enum ReportFileState {
 pub(crate) struct PendingReviewDelivery {
     pub(crate) review_id: String,
     pub(crate) kind: ReviewDeliveryKind,
-    pub(crate) parent_pane_id: String,
+    parent: ReviewParent,
     pub(crate) message: String,
     pub(crate) retries: u8,
     pub(crate) close_reviewer_pane: Option<crate::layout::PaneId>,
@@ -172,7 +201,7 @@ impl App {
                     std::time::Instant::now(),
                 );
                 self.register_api_tab(ws_idx, tab_idx, terminal, runtime, Some(label));
-                if let Some(parent_pane_id) = parent {
+                if let Some(parent) = parent.and_then(|id| self.review_parent(&id)) {
                     let reviewer_pane = self.state.workspaces[ws_idx].tabs[tab_idx].root_pane;
                     let reviewer_pane_id = self
                         .public_pane_id(ws_idx, reviewer_pane)
@@ -181,7 +210,7 @@ impl App {
                         reviewer_pane,
                         PendingReviewReport {
                             review_id,
-                            parent_pane_id,
+                            parent,
                             reviewer_pane_id,
                             harness_label: crate::detect::agent_label(kind).into(),
                             requested_model: trimmed_model,
@@ -191,6 +220,7 @@ impl App {
                             keep_open: params.keep_open,
                             notified_blocked: false,
                             notified_idle_without_report: false,
+                            idle_check: None,
                         },
                     );
                 }
@@ -241,11 +271,145 @@ impl App {
         self.deliver_or_queue_review_notification(
             pending.review_id,
             kind,
-            pending.parent_pane_id,
+            pending.parent,
             message,
-            0,
             None,
         );
+    }
+
+    fn finish_review_report(&mut self, ws_idx: usize, pane_id: PaneId, agent_exited: bool) {
+        let pending = self
+            .pending_review_reports
+            .remove(&pane_id)
+            .expect("pending review report was just checked");
+        let (resolved_model, resolved_effort) =
+            self.resolve_review_model_and_effort(ws_idx, pane_id, &pending);
+        let message = format_review_status_message(
+            &pending.review_id,
+            ReviewDeliveryKind::Finished,
+            &pending.harness_label,
+            resolved_model.as_deref(),
+            resolved_effort.as_deref(),
+            &pending.target_summary,
+            &pending.reviewer_pane_id,
+            Some(&pending.report_path),
+        );
+        let close_reviewer_pane = (!agent_exited && !pending.keep_open).then_some(pane_id);
+        self.deliver_or_queue_review_notification(
+            pending.review_id,
+            ReviewDeliveryKind::Finished,
+            pending.parent,
+            message,
+            close_reviewer_pane,
+        );
+    }
+
+    fn notify_idle_without_report(&mut self, ws_idx: usize, pane_id: PaneId) {
+        let pending_snapshot = {
+            let entry = self
+                .pending_review_reports
+                .get_mut(&pane_id)
+                .expect("pending review report was just checked");
+            entry.notified_idle_without_report = true;
+            entry.clone()
+        };
+        let (resolved_model, resolved_effort) =
+            self.resolve_review_model_and_effort(ws_idx, pane_id, &pending_snapshot);
+        let message = format_review_status_message(
+            &pending_snapshot.review_id,
+            ReviewDeliveryKind::IdleWithoutReport,
+            &pending_snapshot.harness_label,
+            resolved_model.as_deref(),
+            resolved_effort.as_deref(),
+            &pending_snapshot.target_summary,
+            &pending_snapshot.reviewer_pane_id,
+            Some(&pending_snapshot.report_path),
+        );
+        self.deliver_or_queue_review_notification(
+            pending_snapshot.review_id,
+            ReviewDeliveryKind::IdleWithoutReport,
+            pending_snapshot.parent,
+            message,
+            None,
+        );
+    }
+
+    fn idle_reviewer(&self, pane_id: PaneId) -> Option<usize> {
+        let pending = self.pending_review_reports.get(&pane_id)?;
+        let (ws_idx, _) = self.find_pane(pane_id)?;
+        let tid = self.state.workspaces[ws_idx].terminal_id(pane_id)?;
+        let terminal = self.state.terminals.get(tid)?;
+        (terminal.state == AgentState::Idle
+            && terminal.effective_known_agent()?
+                == crate::detect::parse_agent_label(&pending.harness_label)?
+            && !terminal.managed_agent_launch_pending())
+        .then_some(ws_idx)
+    }
+
+    // At most one scan outstanding per idle reviewer. Keep file I/O off the
+    // event loop and never scan all panes on a render or detection tick.
+    fn schedule_review_report_check(&mut self, pane_id: PaneId, notify: bool) -> bool {
+        if self.idle_reviewer(pane_id).is_none() {
+            return false;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        let Some(pending) = self.pending_review_reports.get_mut(&pane_id) else {
+            return false;
+        };
+        if let Some(check) = &mut pending.idle_check {
+            check.notify_if_empty |= notify;
+            return true;
+        }
+        let path = pending.report_path.clone();
+        let tx = self.event_tx.clone();
+        let task = handle.spawn(async move {
+            tokio::time::sleep(REVIEW_RECHECK_DELAY).await;
+            let has_text = tokio::task::spawn_blocking(move || {
+                inspect_report_file(&path) == ReportFileState::HasText
+            })
+            .await
+            .unwrap_or(false);
+            let _ = tx
+                .send(AppEvent::ReviewReportChecked {
+                    pane_id,
+                    task: tokio::task::id(),
+                    has_text,
+                })
+                .await;
+        });
+        pending.idle_check = Some(IdleReportCheck {
+            task: task.id(),
+            notify_if_empty: notify,
+        });
+        true
+    }
+
+    pub(crate) fn handle_review_report_check(
+        &mut self,
+        pane_id: PaneId,
+        task: tokio::task::Id,
+        has_text: bool,
+    ) {
+        let Some(pending) = self.pending_review_reports.get_mut(&pane_id) else {
+            return;
+        };
+        // A scan from a previous idle period may have seen a draft.
+        let Some(check) = pending.idle_check.take_if(|check| check.task == task) else {
+            return;
+        };
+        let Some(ws_idx) = self.idle_reviewer(pane_id) else {
+            return;
+        };
+        if has_text {
+            self.finish_review_report(ws_idx, pane_id, false);
+        } else {
+            if check.notify_if_empty {
+                self.notify_idle_without_report(ws_idx, pane_id);
+            }
+            self.schedule_review_report_check(pane_id, false);
+        }
     }
 
     pub(crate) fn handle_review_pane_state_update(&mut self, update: &PaneStateUpdate) {
@@ -260,35 +424,7 @@ impl App {
             if update.state == AgentState::Idle || agent_exited {
                 let report_state = inspect_report_file(&pending.report_path);
                 if report_state == ReportFileState::HasText {
-                    let pending = self
-                        .pending_review_reports
-                        .remove(&update.pane_id)
-                        .expect("pending review report was just checked");
-                    let (resolved_model, resolved_effort) = self.resolve_review_model_and_effort(
-                        update.ws_idx,
-                        update.pane_id,
-                        &pending,
-                    );
-                    let message = format_review_status_message(
-                        &pending.review_id,
-                        ReviewDeliveryKind::Finished,
-                        &pending.harness_label,
-                        resolved_model.as_deref(),
-                        resolved_effort.as_deref(),
-                        &pending.target_summary,
-                        &pending.reviewer_pane_id,
-                        Some(&pending.report_path),
-                    );
-                    let close_reviewer_pane =
-                        (!agent_exited && !pending.keep_open).then_some(update.pane_id);
-                    self.deliver_or_queue_review_notification(
-                        pending.review_id,
-                        ReviewDeliveryKind::Finished,
-                        pending.parent_pane_id,
-                        message,
-                        0,
-                        close_reviewer_pane,
-                    );
+                    self.finish_review_report(update.ws_idx, update.pane_id, agent_exited);
                 } else if agent_exited {
                     let pending = self
                         .pending_review_reports
@@ -321,9 +457,8 @@ impl App {
                     self.deliver_or_queue_review_notification(
                         pending.review_id,
                         kind,
-                        pending.parent_pane_id,
+                        pending.parent,
                         message,
-                        0,
                         None,
                     );
                 } else {
@@ -337,43 +472,18 @@ impl App {
                         AgentState::Working | AgentState::Blocked
                     ) && !update.suppress_completion
                         && !notified_idle_without_report;
-                    if finished_turn_without_report {
-                        let pending_snapshot = {
-                            let entry = self
-                                .pending_review_reports
-                                .get_mut(&update.pane_id)
-                                .expect("pending review report was just checked");
-                            entry.notified_idle_without_report = true;
-                            entry.clone()
-                        };
-                        let (resolved_model, resolved_effort) = self
-                            .resolve_review_model_and_effort(
-                                update.ws_idx,
-                                update.pane_id,
-                                &pending_snapshot,
-                            );
-                        let message = format_review_status_message(
-                            &pending_snapshot.review_id,
-                            ReviewDeliveryKind::IdleWithoutReport,
-                            &pending_snapshot.harness_label,
-                            resolved_model.as_deref(),
-                            resolved_effort.as_deref(),
-                            &pending_snapshot.target_summary,
-                            &pending_snapshot.reviewer_pane_id,
-                            Some(&pending_snapshot.report_path),
-                        );
-                        self.deliver_or_queue_review_notification(
-                            pending_snapshot.review_id,
-                            ReviewDeliveryKind::IdleWithoutReport,
-                            pending_snapshot.parent_pane_id,
-                            message,
-                            0,
-                            None,
-                        );
+                    // Give a late write one check before notifying the author
+                    // that a turn ended without a report.
+                    if !self
+                        .schedule_review_report_check(update.pane_id, finished_turn_without_report)
+                        && finished_turn_without_report
+                    {
+                        self.notify_idle_without_report(update.ws_idx, update.pane_id);
                     }
                 }
             } else if update.state == AgentState::Blocked {
                 if let Some(entry) = self.pending_review_reports.get_mut(&update.pane_id) {
+                    entry.idle_check = None;
                     entry.notified_idle_without_report = false;
                 }
                 self.evict_stale_review_deliveries(
@@ -407,15 +517,15 @@ impl App {
                     self.deliver_or_queue_review_notification(
                         pending_snapshot.review_id,
                         ReviewDeliveryKind::Blocked,
-                        pending_snapshot.parent_pane_id,
+                        pending_snapshot.parent,
                         message,
-                        0,
                         None,
                     );
                 }
             } else {
                 if let Some(entry) = self.pending_review_reports.get_mut(&update.pane_id) {
                     entry.notified_blocked = false;
+                    entry.idle_check = None;
                     if update.state == AgentState::Working {
                         entry.notified_idle_without_report = false;
                     }
@@ -435,7 +545,9 @@ impl App {
         if update.agent_released {
             if let Some(public_pane_id) = self.public_pane_id(update.ws_idx, update.pane_id) {
                 self.deferred_review_deliveries
-                    .retain(|item| item.parent_pane_id != public_pane_id);
+                    .retain(|item| item.parent.pane_id != public_pane_id);
+                self.pending_review_reports
+                    .retain(|_, report| report.parent.pane_id != public_pane_id);
             }
         } else if update.state == AgentState::Idle {
             if let Some(public_pane_id) = self.public_pane_id(update.ws_idx, update.pane_id) {
@@ -479,9 +591,8 @@ impl App {
             self.deliver_or_queue_review_notification(
                 pending.review_id,
                 kind,
-                pending.parent_pane_id,
+                pending.parent,
                 message,
-                0,
                 None,
             );
         }
@@ -489,7 +600,7 @@ impl App {
         let live_deliveries = std::mem::take(&mut self.deferred_review_deliveries);
         self.deferred_review_deliveries = live_deliveries
             .into_iter()
-            .filter(|item| self.parse_pane_id(&item.parent_pane_id).is_some())
+            .filter(|item| self.parse_pane_id(&item.parent.pane_id).is_some())
             .collect();
         let retry_parents = std::mem::take(&mut self.pending_review_retry_parents);
         self.pending_review_retry_parents = retry_parents
@@ -508,7 +619,7 @@ impl App {
             .retain(|item| !(item.review_id == review_id && item.kind == kind));
     }
 
-    fn schedule_review_delivery_retry(&mut self, parent_pane_id: String) {
+    fn schedule_review_delivery_retry(&mut self, parent_pane_id: String, delay: Duration) {
         if !self
             .pending_review_retry_parents
             .insert(parent_pane_id.clone())
@@ -521,7 +632,7 @@ impl App {
         };
         let event_tx = self.event_tx.clone();
         handle.spawn(async move {
-            tokio::time::sleep(REVIEW_DELIVERY_RETRY_DELAY).await;
+            tokio::time::sleep(delay).await;
             let _ = event_tx
                 .send(AppEvent::RetryReviewDelivery { parent_pane_id })
                 .await;
@@ -621,200 +732,193 @@ impl App {
                 for pane_id in reviewer_panes {
                     let _ = event_tx.blocking_send(AppEvent::CloseCompletedReviewerTab { pane_id });
                 }
+            } else {
+                tracing::warn!(
+                    ?reviewer_panes,
+                    "review submission not acknowledged, leaving reviewers open"
+                );
             }
         });
+    }
+
+    fn review_parent(&self, id: &str) -> Option<ReviewParent> {
+        let (ws, pane) = self.parse_pane_id(id)?;
+        let terminal_id = self.state.workspaces[ws].terminal_id(pane)?;
+        let terminal = self.state.terminals.get(terminal_id)?;
+        let process = self
+            .lookup_runtime_sender(ws, pane)
+            .and_then(|runtime| parent_process(terminal, runtime));
+        let agent = terminal
+            .effective_known_agent()
+            .or_else(|| process.map(|(agent, _)| agent))?;
+        let pid = process
+            .filter(|(live, _)| *live == agent)
+            .map(|(_, pid)| pid);
+        let session = terminal
+            .persisted_agent_session
+            .as_ref()
+            .filter(|s| crate::detect::parse_agent_label(&s.agent) == Some(agent))
+            .map(|s| s.session_ref.clone());
+        if pid.is_none() && session.is_none() {
+            tracing::warn!(
+                parent_pane_id = id,
+                "cannot identify review author, leaving reviewer open"
+            );
+            return None;
+        }
+        Some(ReviewParent {
+            pane_id: id.to_owned(),
+            terminal_id: terminal_id.clone(),
+            agent,
+            pid,
+            session,
+        })
     }
 
     fn deliver_or_queue_review_notification(
         &mut self,
         review_id: String,
         kind: ReviewDeliveryKind,
-        parent_pane_id: String,
+        parent: ReviewParent,
         message: String,
-        retries: u8,
-        close_reviewer_pane: Option<crate::layout::PaneId>,
-    ) -> bool {
+        close_reviewer_pane: Option<PaneId>,
+    ) {
         if kind.is_terminal() {
             self.deferred_review_deliveries
                 .retain(|item| item.review_id != review_id || item.kind.is_terminal());
         }
-        let Some((ws_idx, pane_id)) = self.parse_pane_id(&parent_pane_id) else {
-            return false;
-        };
-        let Some(terminal_id) = self
-            .state
-            .workspaces
-            .get(ws_idx)
-            .and_then(|ws| ws.terminal_id(pane_id))
-            .cloned()
-        else {
-            return false;
-        };
-        let Some(terminal) = self.state.terminals.get(&terminal_id) else {
-            return false;
-        };
-        if matches!(terminal.state, AgentState::Blocked | AgentState::Working)
-            || terminal.managed_agent_launch_pending()
-        {
-            self.deferred_review_deliveries.push(PendingReviewDelivery {
-                review_id,
-                kind,
-                parent_pane_id,
-                message,
-                retries,
-                close_reviewer_pane,
-            });
-            return true;
-        }
-        let Some(expected_agent) = terminal.effective_known_agent() else {
-            return false;
-        };
-        let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
-            return false;
-        };
-        if !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
-            return false;
-        }
-        match super::agents::queue_agent_prompt_submission(
-            runtime,
-            Some(expected_agent),
-            &message,
-            None,
-        ) {
-            Ok(completion) => {
-                if let Some(reviewer_pane) = close_reviewer_pane {
-                    self.spawn_reviewer_close_on_submission_ack(completion, vec![reviewer_pane]);
-                }
-                true
-            }
-            Err(super::agents::PromptSubmissionError::QueueFull(_))
-                if retries < MAX_DELIVERY_RETRIES =>
-            {
-                let retry_parent = parent_pane_id.clone();
-                self.deferred_review_deliveries.push(PendingReviewDelivery {
-                    review_id,
-                    kind,
-                    parent_pane_id,
-                    message,
-                    retries: retries + 1,
-                    close_reviewer_pane,
-                });
-                self.schedule_review_delivery_retry(retry_parent);
-                true
-            }
-            Err(err) => {
-                tracing::warn!(
-                    parent_pane_id = %parent_pane_id,
-                    err = %err.into_message(),
-                    "failed to deliver review completion notification"
-                );
-                false
-            }
-        }
+        let id = parent.pane_id.clone();
+        self.deferred_review_deliveries.push(PendingReviewDelivery {
+            review_id,
+            kind,
+            parent,
+            message,
+            retries: 0,
+            close_reviewer_pane,
+        });
+        self.flush_deferred_review_deliveries(&id);
     }
 
-    pub(crate) fn flush_deferred_review_deliveries(&mut self, parent_pane_id: &str) {
+    fn flush_deferred_review_deliveries(&mut self, id: &str) {
         if !self
             .deferred_review_deliveries
             .iter()
-            .any(|item| item.parent_pane_id == parent_pane_id)
+            .any(|item| item.parent.pane_id == id)
         {
             return;
         }
-        let Some((ws_idx, pane_id)) = self.parse_pane_id(parent_pane_id) else {
+        let Some((ws, pane)) = self.parse_pane_id(id) else {
             self.deferred_review_deliveries
-                .retain(|item| item.parent_pane_id != parent_pane_id);
+                .retain(|item| item.parent.pane_id != id);
             return;
         };
-        let Some(terminal_id) = self
-            .state
-            .workspaces
-            .get(ws_idx)
-            .and_then(|ws| ws.terminal_id(pane_id))
-            .cloned()
+        let Some(terminal) = self.state.workspaces[ws]
+            .terminal_id(pane)
+            .and_then(|tid| self.state.terminals.get(tid))
         else {
             self.deferred_review_deliveries
-                .retain(|item| item.parent_pane_id != parent_pane_id);
+                .retain(|item| item.parent.pane_id != id);
             return;
         };
-        let Some(terminal) = self.state.terminals.get(&terminal_id) else {
-            self.deferred_review_deliveries
-                .retain(|item| item.parent_pane_id != parent_pane_id);
-            return;
-        };
-        if matches!(terminal.state, AgentState::Blocked | AgentState::Working)
-            || terminal.managed_agent_launch_pending()
+        let agent = terminal.effective_known_agent();
+        let session = terminal
+            .persisted_agent_session
+            .as_ref()
+            .map(|s| &s.session_ref);
+        self.deferred_review_deliveries.retain(|item| {
+            let parent = &item.parent;
+            parent.pane_id != id
+                || (parent.terminal_id == terminal.id
+                    && agent.is_none_or(|agent| agent == parent.agent)
+                    && parent
+                        .session
+                        .as_ref()
+                        .zip(session)
+                        .is_none_or(|(old, current)| old == current))
+        });
+        if !self
+            .deferred_review_deliveries
+            .iter()
+            .any(|item| item.parent.pane_id == id)
         {
-            return;
-        }
-        let Some(expected_agent) = terminal.effective_known_agent() else {
-            self.deferred_review_deliveries
-                .retain(|item| item.parent_pane_id != parent_pane_id);
-            return;
-        };
-        let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
-            self.deferred_review_deliveries
-                .retain(|item| item.parent_pane_id != parent_pane_id);
-            return;
-        };
-        if !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
             return;
         }
 
-        let mut ready = Vec::new();
-        let mut remaining = Vec::new();
-        for item in std::mem::take(&mut self.deferred_review_deliveries) {
-            if item.parent_pane_id == parent_pane_id {
-                ready.push(item);
-            } else {
-                remaining.push(item);
-            }
-        }
-        self.deferred_review_deliveries = remaining;
-        if ready.is_empty() {
-            return;
-        }
-        let combined = ready
-            .iter()
-            .map(|item| item.message.as_str())
-            .collect::<Vec<_>>()
-            .join(" ; ");
-        let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
+        // Busy is not a submission failure. Wait without consuming retries
+        // or repeatedly inspecting a busy pane's foreground processes.
+        let target = agent
+            .filter(|_| {
+                terminal.state == AgentState::Idle && !terminal.managed_agent_launch_pending()
+            })
+            .and_then(|expected| {
+                let runtime =
+                    self.state
+                        .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws, pane)?;
+                let (live, pid) = parent_process(terminal, runtime)?;
+                (live == expected).then_some((runtime, live, pid))
+            });
+        let Some((runtime, live, pid)) = target else {
+            self.schedule_review_delivery_retry(id.to_owned(), REVIEW_RECHECK_DELAY);
             return;
         };
-        match super::agents::queue_agent_prompt_submission(
-            runtime,
-            Some(expected_agent),
-            &combined,
-            None,
-        ) {
-            Ok(completion) => {
-                let close_panes: Vec<_> = ready
-                    .into_iter()
-                    .filter_map(|item| item.close_reviewer_pane)
-                    .collect();
-                self.spawn_reviewer_close_on_submission_ack(completion, close_panes);
-            }
-            Err(super::agents::PromptSubmissionError::QueueFull(_)) => {
-                let mut requeued = false;
-                for mut item in ready {
-                    if item.retries < MAX_DELIVERY_RETRIES {
+        // Missing session evidence is distinct from a confirmed change.
+        // Leave those items queued until the session is known again.
+        let mut ready: Vec<_> = self
+            .deferred_review_deliveries
+            .extract_if(.., |item| {
+                item.parent.pane_id == id && (session.is_some() || item.parent.session.is_none())
+            })
+            .collect();
+        ready.retain(|item| item.parent.pid.is_none_or(|expected| expected == pid));
+        if !ready.is_empty() {
+            let combined = ready
+                .iter()
+                .map(|item| item.message.as_str())
+                .collect::<Vec<_>>()
+                .join(" ; ");
+            match super::agents::queue_agent_prompt_submission(runtime, Some(live), &combined, None)
+            {
+                Ok(completion) => {
+                    let close_panes = ready
+                        .into_iter()
+                        .filter_map(|item| item.close_reviewer_pane)
+                        .collect();
+                    self.spawn_reviewer_close_on_submission_ack(completion, close_panes);
+                }
+                Err(err) => {
+                    // These errors precede submission. Never replay an ambiguous
+                    // failure after a write, which could duplicate the prompt.
+                    let reason = err.into_message();
+                    ready.retain_mut(|item| {
+                        if item.retries >= MAX_DELIVERY_RETRIES {
+                            tracing::warn!(
+                                parent_pane_id = id,
+                                review_id = %item.review_id,
+                                %reason,
+                                "review submission retries exhausted, leaving reviewer open"
+                            );
+                            return false;
+                        }
                         item.retries += 1;
-                        self.deferred_review_deliveries.push(item);
-                        requeued = true;
+                        true
+                    });
+                    if !ready.is_empty() {
+                        self.deferred_review_deliveries.extend(ready);
+                        self.schedule_review_delivery_retry(
+                            id.to_owned(),
+                            REVIEW_DELIVERY_RETRY_DELAY,
+                        );
+                        return;
                     }
                 }
-                if requeued {
-                    self.schedule_review_delivery_retry(parent_pane_id.to_owned());
-                }
             }
-            Err(err) => {
-                tracing::warn!(
-                    parent_pane_id = %parent_pane_id,
-                    err = %err.into_message(),
-                    "failed to deliver queued review notifications"
-                );
-            }
+        }
+        if self
+            .deferred_review_deliveries
+            .iter()
+            .any(|item| item.parent.pane_id == id)
+        {
+            self.schedule_review_delivery_retry(id.to_owned(), REVIEW_RECHECK_DELAY);
         }
     }
 }
@@ -1719,7 +1823,7 @@ mod tests {
             reviewer,
             PendingReviewReport {
                 review_id: id,
-                parent_pane_id: parent_public_id,
+                parent: app.review_parent(&parent_public_id).unwrap(),
                 reviewer_pane_id: "w1:p2".into(),
                 harness_label: "claude".into(),
                 requested_model: None,
@@ -1729,6 +1833,7 @@ mod tests {
                 keep_open: false,
                 notified_blocked: false,
                 notified_idle_without_report: false,
+                idle_check: None,
             },
         );
         let report = |app: &mut App, pane_id, state: Option<AgentState>| {
@@ -1785,7 +1890,7 @@ mod tests {
             reviewer,
             PendingReviewReport {
                 review_id: id,
-                parent_pane_id: parent_public_id,
+                parent: app.review_parent(&parent_public_id).unwrap(),
                 reviewer_pane_id: "w1:p2".into(),
                 harness_label: "claude".into(),
                 requested_model: None,
@@ -1795,6 +1900,7 @@ mod tests {
                 keep_open: false,
                 notified_blocked: false,
                 notified_idle_without_report: false,
+                idle_check: None,
             },
         );
         for status in [Some(AgentState::Working), None] {
@@ -1855,7 +1961,7 @@ mod tests {
                 pane,
                 PendingReviewReport {
                     review_id: id,
-                    parent_pane_id: parent_public_id.clone(),
+                    parent: app.review_parent(&parent_public_id).unwrap(),
                     reviewer_pane_id: label.into(),
                     harness_label: "codex".into(),
                     requested_model: Some("gpt-6.2-sol".into()),
@@ -1865,6 +1971,7 @@ mod tests {
                     keep_open: false,
                     notified_blocked: false,
                     notified_idle_without_report: false,
+                    idle_check: None,
                 },
             );
         }
@@ -2001,7 +2108,7 @@ mod tests {
             r6,
             PendingReviewReport {
                 review_id: id6,
-                parent_pane_id: parent_public_id.clone(),
+                parent: app.review_parent(&parent_public_id).unwrap(),
                 reviewer_pane_id: "w1:p7".into(),
                 harness_label: "codex".into(),
                 requested_model: None,
@@ -2011,6 +2118,7 @@ mod tests {
                 keep_open: false,
                 notified_blocked: false,
                 notified_idle_without_report: false,
+                idle_check: None,
             },
         );
         app.handle_review_pane_state_update(&make_update(
@@ -2044,14 +2152,7 @@ mod tests {
             .get_mut(&parent_tid)
             .unwrap()
             .detected_agent = None;
-        app.deliver_or_queue_review_notification(
-            "review-9".into(),
-            ReviewDeliveryKind::Finished,
-            parent_public_id,
-            "should not send".into(),
-            0,
-            None,
-        );
+        assert!(app.review_parent(&parent_public_id).is_none());
         assert!(parent_rx.try_recv().is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2065,16 +2166,16 @@ mod tests {
         app.deferred_review_deliveries.push(PendingReviewDelivery {
             review_id: "review-7".into(),
             kind: ReviewDeliveryKind::Finished,
-            parent_pane_id: parent_public_id.clone(),
+            parent: app.review_parent(&parent_public_id).unwrap(),
             message: "[review-7] finished (codex · uncommitted changes · pane w1:p2): /tmp/r7.md"
                 .into(),
             retries: 1,
             close_reviewer_pane: None,
         });
         // Scheduling multiple retries for the same parent coalesces to a single timer.
-        app.schedule_review_delivery_retry(parent_public_id.clone());
-        app.schedule_review_delivery_retry(parent_public_id.clone());
-        app.schedule_review_delivery_retry(parent_public_id.clone());
+        app.schedule_review_delivery_retry(parent_public_id.clone(), REVIEW_DELIVERY_RETRY_DELAY);
+        app.schedule_review_delivery_retry(parent_public_id.clone(), REVIEW_DELIVERY_RETRY_DELAY);
+        app.schedule_review_delivery_retry(parent_public_id.clone(), REVIEW_DELIVERY_RETRY_DELAY);
         assert_eq!(app.pending_review_retry_parents.len(), 1);
 
         let event = tokio::time::timeout(Duration::from_secs(2), app.event_rx.recv())
@@ -2117,14 +2218,13 @@ mod tests {
         app.terminal_runtimes.insert(parent_tid, runtime);
         let _ = &mut parent_rx;
 
-        assert!(app.deliver_or_queue_review_notification(
+        app.deliver_or_queue_review_notification(
             "review-11".into(),
             ReviewDeliveryKind::Finished,
-            parent_public_id.clone(),
+            app.review_parent(&parent_public_id).unwrap(),
             "[review-11] finished (codex · uncommitted changes · pane w1:p2): /tmp/r11.md".into(),
-            0,
             None,
-        ));
+        );
         assert_eq!(app.deferred_review_deliveries.len(), 1);
         assert_eq!(app.deferred_review_deliveries[0].retries, 1);
         assert!(app.pending_review_retry_parents.contains(&parent_public_id));
@@ -2168,7 +2268,7 @@ mod tests {
                 pane,
                 PendingReviewReport {
                     review_id: id,
-                    parent_pane_id: parent_public_id.clone(),
+                    parent: app.review_parent(&parent_public_id).unwrap(),
                     reviewer_pane_id: label.into(),
                     harness_label: "codex".into(),
                     requested_model: Some("gpt-6.2-sol".into()),
@@ -2178,6 +2278,7 @@ mod tests {
                     keep_open,
                     notified_blocked: false,
                     notified_idle_without_report: false,
+                    idle_check: None,
                 },
             );
         }
@@ -2269,5 +2370,238 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn callback_fixture(app: &mut App, parent: &str) -> (crate::layout::PaneId, PathBuf) {
+        let tab = app.state.workspaces[0].test_add_tab(Some("Review"));
+        app.state.ensure_test_terminals();
+        let reviewer = app.state.workspaces[0].tabs[tab].root_pane;
+        let dir = unique_temp_dir(&format!("callback-{}", reviewer.raw()));
+        let (review_id, path) = allocate_review_report(&dir, &mut 12).unwrap();
+        let tid = app.state.workspaces[0]
+            .terminal_id(reviewer)
+            .unwrap()
+            .clone();
+        let terminal = app.state.terminals.get_mut(&tid).unwrap();
+        terminal.detected_agent = Some(Agent::Codex);
+        terminal.state = AgentState::Idle;
+        app.pending_review_reports.insert(
+            reviewer,
+            PendingReviewReport {
+                review_id,
+                parent: app.review_parent(parent).unwrap(),
+                reviewer_pane_id: app.public_pane_id(0, reviewer).unwrap(),
+                harness_label: "codex".into(),
+                requested_model: Some("gpt-6.2-sol".into()),
+                requested_effort: Some("xhigh".into()),
+                target_summary: "uncommitted changes".into(),
+                report_path: path.clone(),
+                keep_open: false,
+                notified_blocked: false,
+                notified_idle_without_report: false,
+                idle_check: None,
+            },
+        );
+        (reviewer, path)
+    }
+
+    async fn next_review_event(app: &mut App) {
+        let event = tokio::time::timeout(Duration::from_secs(3), app.event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        app.handle_internal_event_with_pane_updates(event);
+    }
+
+    #[tokio::test]
+    async fn busy_parent_rechecks_without_a_new_turn_even_after_manual_reviewer_close() {
+        let (mut app, parent, public, tid, mut rx) = test_app_with_parent_runtime();
+        let (reviewer, path) = callback_fixture(&mut app, &public);
+        app.state.terminals.get_mut(&tid).unwrap().state = AgentState::Working;
+        std::fs::write(&path, "review complete").unwrap();
+        app.handle_review_pane_state_update(&make_update(
+            reviewer,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        assert_eq!(app.deferred_review_deliveries.len(), 1);
+        assert_eq!(
+            app.deferred_review_deliveries[0].close_reviewer_pane,
+            Some(reviewer)
+        );
+        assert!(app.pending_review_retry_parents.contains(&public));
+        assert!(app.find_pane(reviewer).is_some());
+        app.state.terminals.get_mut(&tid).unwrap().state = AgentState::Blocked;
+        next_review_event(&mut app).await;
+        assert_eq!(app.deferred_review_deliveries[0].retries, 0);
+        assert!(rx.try_recv().is_err());
+        assert!(app.state.workspaces[0].close_tab(1));
+        app.prune_closed_review_state();
+        assert_eq!(app.deferred_review_deliveries.len(), 1);
+        app.state.terminals.get_mut(&tid).unwrap().state = AgentState::Idle;
+        next_review_event(&mut app).await;
+        assert!(recv_submitted(&mut rx)
+            .await
+            .contains("[review-12] finished"));
+        assert!(app.deferred_review_deliveries.is_empty());
+        assert!(app.pending_review_retry_parents.is_empty());
+        next_review_event(&mut app).await;
+        assert!(app.find_pane(parent).is_some());
+        assert!(rx.try_recv().is_err());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn late_file_finishes_once_without_another_reviewer_event() {
+        let (mut app, _, public, _, mut rx) = test_app_with_parent_runtime();
+        let (reviewer, path) = callback_fixture(&mut app, &public);
+        app.handle_review_pane_state_update(&make_update(
+            reviewer,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        std::fs::write(&path, "review complete").unwrap();
+        next_review_event(&mut app).await;
+        assert!(recv_submitted(&mut rx)
+            .await
+            .contains("[review-12] finished"));
+        assert!(!app.pending_review_reports.contains_key(&reviewer));
+        next_review_event(&mut app).await;
+        assert!(app.find_pane(reviewer).is_none());
+        assert!(rx.try_recv().is_err());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_file_watcher_rearms_but_ignores_drafts_after_work_resumes() {
+        let (mut app, _, public, _, mut rx) = test_app_with_parent_runtime();
+        let (reviewer, path) = callback_fixture(&mut app, &public);
+        app.handle_review_pane_state_update(&make_update(
+            reviewer,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        next_review_event(&mut app).await;
+        assert!(recv_submitted(&mut rx)
+            .await
+            .contains("idle without report"));
+        let tid = app.state.workspaces[0]
+            .terminal_id(reviewer)
+            .unwrap()
+            .clone();
+        app.state.terminals.get_mut(&tid).unwrap().state = AgentState::Working;
+        app.handle_review_pane_state_update(&make_update(
+            reviewer,
+            AgentState::Idle,
+            AgentState::Working,
+            false,
+        ));
+        std::fs::write(&path, "draft").unwrap();
+        next_review_event(&mut app).await;
+        assert!(app.pending_review_reports[&reviewer].idle_check.is_none());
+        assert!(rx.try_recv().is_err());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unknown_parent_recovers_but_replacement_session_never_gets_a_prompt() {
+        for replaced in [false, true] {
+            let (mut app, _, public, tid, mut rx) = test_app_with_parent_runtime();
+            let session = |id| crate::agent_resume::PersistedAgentSession {
+                agent: "agy".into(),
+                source: "herdr:antigravity_cli".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::id(id).unwrap(),
+            };
+            app.state
+                .terminals
+                .get_mut(&tid)
+                .unwrap()
+                .persisted_agent_session = Some(session("original"));
+            let (reviewer, path) = callback_fixture(&mut app, &public);
+            std::fs::write(&path, "review complete").unwrap();
+            app.state.terminals.get_mut(&tid).unwrap().detected_agent = None;
+            app.handle_review_pane_state_update(&make_update(
+                reviewer,
+                AgentState::Working,
+                AgentState::Idle,
+                false,
+            ));
+            assert_eq!(app.deferred_review_deliveries.len(), 1);
+            let terminal = app.state.terminals.get_mut(&tid).unwrap();
+            terminal.detected_agent = Some(Agent::Antigravity);
+            if replaced {
+                terminal.persisted_agent_session = Some(session("new-session"));
+            }
+            next_review_event(&mut app).await;
+            assert!(app.deferred_review_deliveries.is_empty());
+            assert!(app.pending_review_retry_parents.is_empty());
+            if replaced {
+                assert!(app.find_pane(reviewer).is_some());
+                assert!(rx.try_recv().is_err());
+            } else {
+                assert!(recv_submitted(&mut rx)
+                    .await
+                    .contains("[review-12] finished"));
+            }
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_pre_submission_is_retried_with_a_limit() {
+        let (mut app, _, public, tid, rx) = test_app_with_parent_runtime();
+        app.state.terminals.get_mut(&tid).unwrap().detected_agent = Some(Agent::GithubCopilot);
+        let (reviewer, path) = callback_fixture(&mut app, &public);
+        std::fs::write(&path, "review complete").unwrap();
+        drop(rx);
+        app.handle_review_pane_state_update(&make_update(
+            reviewer,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        for attempt in 1..=MAX_DELIVERY_RETRIES {
+            assert_eq!(app.deferred_review_deliveries[0].retries, attempt);
+            next_review_event(&mut app).await;
+        }
+        assert!(app.deferred_review_deliveries.is_empty());
+        assert!(app.pending_review_retry_parents.is_empty());
+        assert!(app.find_pane(reviewer).is_some());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_runtime_retries_and_a_replaced_process_is_rejected() {
+        for replaced in [false, true] {
+            let (mut app, _, public, tid, mut rx) = test_app_with_parent_runtime();
+            let (reviewer, path) = callback_fixture(&mut app, &public);
+            let runtime = app.terminal_runtimes.remove(&tid).unwrap();
+            std::fs::write(&path, "review complete").unwrap();
+            app.handle_review_pane_state_update(&make_update(
+                reviewer,
+                AgentState::Working,
+                AgentState::Idle,
+                false,
+            ));
+            assert_eq!(app.deferred_review_deliveries.len(), 1);
+            if replaced {
+                app.deferred_review_deliveries[0].parent.pid = Some(42);
+            }
+            app.terminal_runtimes.insert(tid, runtime);
+            next_review_event(&mut app).await;
+            assert!(app.deferred_review_deliveries.is_empty());
+            if replaced {
+                assert!(rx.try_recv().is_err());
+                assert!(app.find_pane(reviewer).is_some());
+            } else {
+                assert!(recv_submitted(&mut rx)
+                    .await
+                    .contains("[review-12] finished"));
+            }
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
     }
 }
