@@ -1163,14 +1163,13 @@ fn review_launch(
             argv.push("--dangerously-bypass-hook-trust".into());
         }
         Agent::Claude => {
+            // Bypassed permissions already allow writing the report. Passing its
+            // directory with `--add-dir` makes Claude ask to trust it every time.
             argv.push("--dangerously-skip-permissions".into());
             argv.extend([
                 "--settings".into(),
                 "{\"skipDangerousModePermissionPrompt\":true}".into(),
             ]);
-            if let Some(dir) = report_dir {
-                argv.extend(["--add-dir".into(), dir.into()]);
-            }
         }
         Agent::Antigravity => {
             argv.push("--dangerously-skip-permissions".into());
@@ -1197,9 +1196,7 @@ fn review_launch(
     if kind == Agent::Antigravity {
         argv.push(format!("--prompt-interactive={prompt}"));
     } else {
-        // Terminate option parsing before the positional prompt so variadic flags
-        // like Claude's `--add-dir <directories...>` never swallow the prompt when
-        // `--model` and `--effort` are omitted.
+        // Terminate option parsing so no flag can swallow the positional prompt.
         argv.push("--".into());
         argv.push(prompt);
     }
@@ -1359,8 +1356,6 @@ mod tests {
                 "--dangerously-skip-permissions",
                 "--settings",
                 "{\"skipDangerousModePermissionPrompt\":true}",
-                "--add-dir",
-                "/tmp/herdr-reviews-501",
                 "--model=chosen-model",
                 "--effort=high",
                 "--",
@@ -1368,7 +1363,7 @@ mod tests {
             ]
         );
 
-        // When model and effort are omitted, `--` still separates `--add-dir` from the prompt.
+        // When model and effort are omitted, `--` still separates the flags from the prompt.
         let mut bare_claude = params.clone();
         bare_claude.model = None;
         bare_claude.effort = None;
@@ -1376,7 +1371,7 @@ mod tests {
             review_launch(Agent::Claude, &bare_claude, "review-1", report_path).unwrap();
         assert_eq!(
             claude_default[claude_default.len() - 3..claude_default.len() - 1],
-            ["/tmp/herdr-reviews-501", "--"]
+            ["{\"skipDangerousModePermissionPrompt\":true}", "--"]
         );
 
         let (_, _, agy) =
