@@ -10,7 +10,7 @@ mod agent_suspend_tests;
 pub(crate) mod agent_view;
 mod agents;
 pub(crate) use agents::{AGENT_START_SETTLE_DELAY, MAX_AGENT_START_TIMEOUT};
-mod api;
+pub(crate) mod api;
 #[cfg(test)]
 pub(crate) use api::test_support::exiting_test_command;
 mod api_helpers;
@@ -170,6 +170,13 @@ pub struct App {
         HashMap<crate::layout::PaneId, api::review::PendingReviewReport>,
     pub(crate) deferred_review_deliveries: Vec<api::review::PendingReviewDelivery>,
     pub(crate) pending_review_retry_parents: std::collections::HashSet<String>,
+    pub(crate) next_impl_seq: u64,
+    pub(crate) pending_implementations:
+        HashMap<crate::layout::PaneId, api::implement::PendingImplementation>,
+    pub(crate) deferred_impl_deliveries: Vec<api::implement::PendingImplDelivery>,
+    pub(crate) pending_impl_retry_parents: std::collections::HashSet<String>,
+    pub(crate) pending_impl_worktree_paths: std::collections::HashSet<std::path::PathBuf>,
+    pub(crate) pending_impl_branches: std::collections::HashSet<(String, String)>,
     pub(crate) config_reloaded_from_disk: bool,
     client_shell_keybindings_profile: Option<String>,
     endpoint_commands: custom_commands::EndpointCommandRegistry,
@@ -706,6 +713,12 @@ impl App {
             pending_review_reports: HashMap::new(),
             deferred_review_deliveries: Vec::new(),
             pending_review_retry_parents: std::collections::HashSet::new(),
+            next_impl_seq: 1,
+            pending_implementations: HashMap::new(),
+            deferred_impl_deliveries: Vec::new(),
+            pending_impl_retry_parents: std::collections::HashSet::new(),
+            pending_impl_worktree_paths: std::collections::HashSet::new(),
+            pending_impl_branches: std::collections::HashSet::new(),
             config_reloaded_from_disk: false,
             client_shell_keybindings_profile,
             endpoint_commands,

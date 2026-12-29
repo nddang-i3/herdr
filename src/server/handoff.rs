@@ -51,6 +51,14 @@ pub(crate) struct HandoffManifest {
     /// committed. Absent from manifests written before this field existed.
     #[serde(default)]
     pub host_shutdown_intent: Option<crate::platform::HostShutdownIntent>,
+    /// Active implementer handoffs that outlive a live server replacement.
+    /// Absent from manifests written before this field existed.
+    #[serde(default)]
+    pub active_implementations: Vec<crate::app::api::implement::HandoffImplementationState>,
+    /// Queued implementer callbacks waiting for a busy launcher pane to become idle.
+    /// Absent from manifests written before this field existed.
+    #[serde(default)]
+    pub deferred_impl_deliveries: Vec<crate::app::api::implement::PendingImplDelivery>,
 }
 
 #[cfg(unix)]
@@ -323,6 +331,8 @@ pub(crate) fn manifest_for(
         panes,
         api_window_title,
         host_shutdown_intent,
+        active_implementations: Vec::new(),
+        deferred_impl_deliveries: Vec::new(),
     }
 }
 

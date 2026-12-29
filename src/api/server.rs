@@ -603,6 +603,11 @@ fn handle_request(
             return error_response_json(request.id, code, message);
         }
     }
+    if let Method::AgentHandoffImplement(params) = &request.method {
+        if let Err((code, message)) = super::implement::check_availability(params) {
+            return error_response_json(request.id, code, message);
+        }
+    }
 
     dispatch_to_app(request, api_tx, None, response_write_complete, None)
 }

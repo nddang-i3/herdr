@@ -318,3 +318,112 @@ fn handoff_review_rejects_ambiguous_targets_and_invalid_packets() {
         );
     }
 }
+
+#[test]
+fn handoff_implement_parses_launch_reply_and_close() {
+    use super::implement::ImplementOperation;
+
+    let temp_dir = std::env::temp_dir().join(format!("herdr-bindings-impl-{}", std::process::id()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let plan_file = temp_dir.join("plan.md");
+    std::fs::write(&plan_file, "# Plan\nImplement feature X.\n").unwrap();
+    let reply_file = temp_dir.join("reply.md");
+    std::fs::write(&reply_file, "Go with option B.\n").unwrap();
+
+    let repo_root = env!("CARGO_MANIFEST_DIR");
+    let plan_str = plan_file.to_str().unwrap();
+    let reply_str = reply_file.to_str().unwrap();
+
+    let args = [
+        "handoff-implement",
+        "launch",
+        "codex",
+        "--repo",
+        repo_root,
+        "--plan",
+        plan_str,
+        "--branch",
+        "feat/impl-x",
+        "--base",
+        "master",
+        "--model",
+        "gpt-5.4",
+        "--effort",
+        "high",
+        "--env",
+        "uv run",
+    ];
+    let Operation::HandoffImplement(ImplementOperation::Launch(launch)) = parse(&args).unwrap()
+    else {
+        panic!("expected implement launch")
+    };
+    assert_eq!(launch.kind, "codex");
+    assert_eq!(launch.repo_root, repo_root);
+    assert_eq!(launch.plan, "# Plan\nImplement feature X.\n");
+    assert_eq!(launch.branch.as_deref(), Some("feat/impl-x"));
+    assert_eq!(launch.base.as_deref(), Some("master"));
+    assert_eq!(launch.model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(launch.effort.as_deref(), Some("high"));
+    assert_eq!(launch.env.as_deref(), Some("uv run"));
+
+    let Operation::HandoffImplement(ImplementOperation::Reply(reply)) =
+        parse(&["handoff-implement", "reply", "impl-3", "Use option A"]).unwrap()
+    else {
+        panic!("expected implement reply")
+    };
+    assert_eq!(reply.impl_id, "impl-3");
+    assert_eq!(reply.text, "Use option A");
+
+    let Operation::HandoffImplement(ImplementOperation::Reply(reply_from_file)) =
+        parse(&["handoff-implement", "reply", "impl-3", "--file", reply_str]).unwrap()
+    else {
+        panic!("expected implement reply from file")
+    };
+    assert_eq!(reply_from_file.impl_id, "impl-3");
+    assert_eq!(reply_from_file.text, "Go with option B.\n");
+
+    let Operation::HandoffImplement(ImplementOperation::Close(close)) =
+        parse(&["handoff-implement", "close", "impl-3"]).unwrap()
+    else {
+        panic!("expected implement close")
+    };
+    assert_eq!(close.impl_id, "impl-3");
+
+    for bad in [
+        &[
+            "handoff-implement",
+            "launch",
+            "codex",
+            "--repo",
+            repo_root,
+            "--plan",
+            plan_str,
+            "--branch",
+            "main",
+        ][..],
+        &[
+            "handoff-implement",
+            "launch",
+            "codex",
+            "--repo",
+            repo_root,
+            "--plan",
+            plan_str,
+            "--branch",
+            "master",
+        ],
+        &["handoff-implement", "reply", "impl-3"],
+        &[
+            "handoff-implement",
+            "reply",
+            "impl-3",
+            "inline",
+            "--file",
+            reply_str,
+        ],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

@@ -41,6 +41,7 @@ impl App {
         }
         if had_shutdowns {
             self.prune_closed_review_state();
+            self.prune_closed_impl_state();
         }
     }
 

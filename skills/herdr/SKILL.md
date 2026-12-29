@@ -186,6 +186,19 @@ Herdr checks the nstack review skill and launches Codex, Claude Code, or Antigra
 
 In the grouped agents panel, reviewers appear under their author while both panes are detected in the same workspace. Click a reviewer to steer it, then click the author to return. The default row shows **Reviewer** above the model and effort. Pass the full native model ID in `--model` when the user specifies a version. Updated session hooks report the resolved `model` token when the harness supplies it. Otherwise Herdr shows the requested ID or alias, or “Default model” when omitted. The reviewer keeps its `herdr_agent_role` even if the author closes. Other tokens include `herdr_review_id`, `herdr_review_report`, `herdr_review_parent` (author pane ID), `herdr_review_model` and `herdr_review_effort` when supplied.
 
+## Hand off an implementation
+
+When the user requests an implementation handoff, use nstack's `handoff-implement` skill. Write a free-form markdown plan file and launch from the repository's Herdr pane:
+
+```bash
+herdr agent handoff-implement launch codex --model gpt-5.4 --effort high \
+  --branch feat/my-change --plan /tmp/plan.md
+```
+
+Herdr always creates a fresh isolated Git worktree on a new branch (auto-generated if `--branch` is omitted, never `main`/`master`), snapshots the plan, checks the nstack `implement` skill (1.2.0+), and opens a background **Implementer** tab (`Impl · <branch>`) in the calling workspace. Each handoff gets an `impl-#` ID (`herdr_impl_id`), worktree (`herdr_impl_worktree`), branch (`herdr_impl_branch`), question path (`herdr_impl_question`), and report path (`herdr_impl_report`).
+
+When the implementer writes `herdr_impl_question` and goes idle, Herdr delivers `[impl-#] needs decision (...): <question_path>` to `herdr_impl_parent`. Send decisions or post-finish follow-ups back into the live session with `herdr agent handoff-implement reply <impl-#> <TEXT>` (or `--file <PATH|->`), which archives the prior question/report and resets turn tracking. When the implementer finishes writing `herdr_impl_report` and goes idle, Herdr delivers `[impl-#] finished (...): <report_path>` and keeps the tab open until the launcher verifies the committed worktree and closes it with `herdr agent handoff-implement close <impl-#>` (which closes only the tab and preserves the Git worktree on disk).
+
 ## Run an ordinary command in another pane
 
 Create a sibling pane with the same geometry rule, preserve the caller's working directory, and keep user focus unchanged:
