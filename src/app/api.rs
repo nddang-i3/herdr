@@ -116,6 +116,11 @@ impl App {
             return Vec::new();
         }
 
+        if let AppEvent::RetryReviewDelivery { parent_pane_id } = ev {
+            self.flush_deferred_review_deliveries(&parent_pane_id);
+            return Vec::new();
+        }
+
         if let AppEvent::GitStatusRefreshed {
             results,
             cache_updates,
@@ -271,6 +276,8 @@ impl App {
                     self.sync_pane_detection_authority(*pane_id);
                     self.refresh_new_herdr_toast_context_for_update(&update, &previous_toast);
                     self.emit_pane_state_update(&update);
+                } else {
+                    self.handle_review_pane_process_exit(*pane_id);
                 }
                 if self.runtime_exit_action(*pane_id) == RuntimeExitAction::RespawnShell
                     && self.respawn_shell_for_launch_pane(*pane_id, true)

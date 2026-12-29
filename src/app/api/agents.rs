@@ -268,9 +268,13 @@ impl App {
             .and_then(|wait| wait.submission_deadline);
         #[cfg(not(windows))]
         let submit_deadline = None;
-        let completion =
-            queue_agent_prompt_submission(runtime, Some(expected_agent), &params.text, submit_deadline)
-                .map_err(|err| encode_error(id.clone(), "agent_prompt_failed", err))?;
+        let completion = queue_agent_prompt_submission(
+            runtime,
+            Some(expected_agent),
+            &params.text,
+            submit_deadline,
+        )
+        .map_err(|err| encode_error(id.clone(), "agent_prompt_failed", err))?;
         Ok((id, agent, completion))
     }
 
