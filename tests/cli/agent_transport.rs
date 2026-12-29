@@ -348,3 +348,84 @@ fn handoff_review_infers_the_linked_worktree_and_branch_from_a_subdirectory() {
     assert!(String::from_utf8_lossy(&detached.stderr).contains("--branch"));
     cleanup_test_base(&base);
 }
+
+#[test]
+fn handoff_implement_launch_reply_and_close_round_trip_over_socket() {
+    let base = unique_test_dir();
+    let repo = base.join("repo");
+    create_committed_repo(&repo);
+    let nested = repo.join("sub");
+    fs::create_dir(&nested).unwrap();
+    let plan_file = base.join("plan.md");
+    fs::write(&plan_file, "# Plan\nBuild handoff implement.\n").unwrap();
+
+    let socket = base.join("herdr.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for _ in 0..3 {
+            let (mut stream, line) = accept_fake_cli_operation(&listener);
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            writeln!(
+                stream,
+                "{}",
+                serde_json::json!({"id": request["id"], "result": {"type": "ok"}})
+            )
+            .unwrap();
+            requests.push(request);
+        }
+        requests
+    });
+
+    let launch_out = run_cli_in_dir(
+        &socket,
+        &[
+            "agent",
+            "handoff-implement",
+            "launch",
+            "codex",
+            "--workspace",
+            "w1",
+            "--branch",
+            "feat/demo",
+            "--plan",
+            plan_file.to_str().unwrap(),
+        ],
+        &nested,
+    );
+    assert!(launch_out.status.success(), "{launch_out:?}");
+
+    let reply_out = run_cli(
+        &socket,
+        &[
+            "agent",
+            "handoff-implement",
+            "reply",
+            "impl-1",
+            "Use option B",
+        ],
+    );
+    assert!(reply_out.status.success(), "{reply_out:?}");
+
+    let close_out = run_cli(&socket, &["agent", "handoff-implement", "close", "impl-1"]);
+    assert!(close_out.status.success(), "{close_out:?}");
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests[0]["method"], "agent.handoff_implement");
+    assert_eq!(
+        requests[0]["params"]["repo_root"],
+        repo.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(requests[0]["params"]["branch"], "feat/demo");
+    assert_eq!(
+        requests[0]["params"]["plan"],
+        "# Plan\nBuild handoff implement.\n"
+    );
+    assert_eq!(requests[1]["method"], "agent.handoff_implement.reply");
+    assert_eq!(requests[1]["params"]["impl_id"], "impl-1");
+    assert_eq!(requests[1]["params"]["text"], "Use option B");
+    assert_eq!(requests[2]["method"], "agent.handoff_implement.close");
+    assert_eq!(requests[2]["params"]["impl_id"], "impl-1");
+
+    cleanup_test_base(&base);
+}

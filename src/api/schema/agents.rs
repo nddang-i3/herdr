@@ -289,3 +289,37 @@ pub struct AgentHandoffReviewParams {
     #[serde(default, skip_serializing_if = "super::is_false")]
     pub keep_open: bool,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentHandoffImplementParams {
+    /// Launcher pane in the destination workspace, when launched from Herdr.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pane_id: Option<String>,
+    pub workspace_id: String,
+    /// Absolute path to the source Git repository or worktree on the server.
+    pub repo_root: String,
+    pub kind: String,
+    /// Free-form markdown implementation plan.
+    pub plan: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentHandoffImplementReplyParams {
+    pub impl_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentHandoffImplementCloseParams {
+    pub impl_id: String,
+}

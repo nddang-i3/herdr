@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 mod agent_view;
 mod agents;
 mod env;
+pub(crate) mod implement;
 mod integrations;
 mod layouts;
 mod panes;
@@ -118,6 +119,10 @@ impl App {
 
         if let AppEvent::RetryReviewDelivery { parent_pane_id } = ev {
             self.handle_review_delivery_retry(&parent_pane_id);
+            return Vec::new();
+        }
+        if let AppEvent::RetryImplDelivery { parent_pane_id } = ev {
+            self.handle_impl_delivery_retry(&parent_pane_id);
             return Vec::new();
         }
         if let AppEvent::CloseCompletedReviewerTab { pane_id } = ev {
@@ -282,6 +287,7 @@ impl App {
                     self.emit_pane_state_update(&update);
                 } else {
                     self.handle_review_pane_process_exit(*pane_id);
+                    self.handle_impl_pane_process_exit(*pane_id);
                 }
                 if self.runtime_exit_action(*pane_id) == RuntimeExitAction::RespawnShell
                     && self.respawn_shell_for_launch_pane(*pane_id, true)
@@ -772,6 +778,7 @@ impl App {
         }
 
         self.handle_review_pane_state_update(update);
+        self.handle_impl_pane_state_update(update);
     }
 
     pub(crate) fn sync_toast_deadline(
@@ -1160,6 +1167,15 @@ impl App {
             Method::AgentStart(params) => return self.handle_agent_start(request.id, params),
             Method::AgentHandoffReview(params) => {
                 return self.handle_agent_handoff_review(request.id, params);
+            }
+            Method::AgentHandoffImplement(params) => {
+                return self.handle_agent_handoff_implement(request.id, params);
+            }
+            Method::AgentHandoffImplementReply(params) => {
+                return self.handle_agent_handoff_implement_reply(request.id, params);
+            }
+            Method::AgentHandoffImplementClose(params) => {
+                return self.handle_agent_handoff_implement_close(request.id, params);
             }
             Method::AgentPrompt(_) => {
                 return responses::encode_error(

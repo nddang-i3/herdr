@@ -3330,3 +3330,40 @@ fn review_order_is_local_to_the_workspace_and_preserves_custom_views() {
     projection.agent_order = vec!["other".into(), "r2".into()];
     assert_eq!(ordered(&projection, Spaces), ["other", "r2"]);
 }
+
+#[test]
+fn grouped_implementer_follows_launcher_with_implementer_headline() {
+    use crate::api::implement::{IMPL_EFFORT, IMPL_MODEL, IMPL_PARENT};
+    use crate::api::review::AGENT_ROLE;
+    let mut projection = snapshot();
+    let implementer = ClientShellAgent {
+        pane_id: "pane_5".into(),
+        focused: false,
+        agent: Some("codex".into()),
+        tokens: vec![
+            (AGENT_ROLE.into(), "implementer".into()),
+            (IMPL_PARENT.into(), "pane_1".into()),
+            (IMPL_MODEL.into(), "gpt-5.4".into()),
+            (IMPL_EFFORT.into(), "high".into()),
+        ],
+        ..agent("impl", AgentStatus::Working, 2)
+    };
+    projection.agents = vec![implementer, agent("launcher", AgentStatus::Idle, 1)];
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.config.harness_logos = false;
+    state.set_snapshot(Box::new(projection));
+    state.set_pane_surface(surface());
+    let lines = frame_rows(&state.compose(106, 48).unwrap());
+    let ids = state
+        .hits
+        .agents
+        .iter()
+        .map(|(_, id)| id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["pane_1", "pane_5"]);
+    let row = state.hits.agents[1].0;
+    assert!(lines[row.y as usize].contains("└─"));
+    assert!(lines[row.y as usize].contains("Implementer"));
+    assert!(lines[row.y as usize + 1].contains("GPT-5.4 · High"));
+    assert_eq!(row.height, 2);
+}

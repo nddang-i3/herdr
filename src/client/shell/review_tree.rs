@@ -1,6 +1,7 @@
 //! Group review terminals with their author in the workspace-sorted agent list.
 use std::collections::{HashMap, HashSet};
 
+use crate::api::implement::{IMPL_EFFORT, IMPL_MODEL, IMPL_PARENT};
 use crate::api::review::{AGENT_ROLE, REVIEW_EFFORT, REVIEW_MODEL, REVIEW_PARENT};
 use crate::protocol::ClientShellAgent;
 
@@ -13,7 +14,7 @@ fn token<'a>(agent: &'a ClientShellAgent, key: &str) -> Option<&'a str> {
 }
 
 pub(super) fn parent(agent: &ClientShellAgent) -> Option<&str> {
-    token(agent, REVIEW_PARENT)
+    token(agent, REVIEW_PARENT).or_else(|| token(agent, IMPL_PARENT))
 }
 
 // One endpoint at a time. Stable preorder keeps siblings in tab order even
@@ -59,7 +60,9 @@ pub(super) fn capitalized(text: &str) -> String {
 }
 
 pub(super) fn role(agent: &ClientShellAgent) -> Option<&str> {
-    token(agent, AGENT_ROLE).or_else(|| parent(agent).map(|_| "reviewer"))
+    token(agent, AGENT_ROLE)
+        .or_else(|| token(agent, REVIEW_PARENT).map(|_| "reviewer"))
+        .or_else(|| token(agent, IMPL_PARENT).map(|_| "implementer"))
 }
 
 // Preserve the supplied version and variant. Never infer an alias's version
@@ -91,9 +94,12 @@ fn model_name(model: &str) -> String {
 pub(super) fn details(agent: &ClientShellAgent) -> (String, Option<String>) {
     let model = token(agent, "model")
         .or_else(|| token(agent, REVIEW_MODEL))
+        .or_else(|| token(agent, IMPL_MODEL))
         .map(model_name)
         .unwrap_or_else(|| "Default model".into());
-    let effort = token(agent, "effort").or_else(|| token(agent, REVIEW_EFFORT));
+    let effort = token(agent, "effort")
+        .or_else(|| token(agent, REVIEW_EFFORT))
+        .or_else(|| token(agent, IMPL_EFFORT));
     (model, effort.map(capitalized))
 }
 

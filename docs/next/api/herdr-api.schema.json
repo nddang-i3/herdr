@@ -1228,6 +1228,94 @@
     },
     "request": {
       "$defs": {
+        "AgentHandoffImplementCloseParams": {
+          "properties": {
+            "impl_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "impl_id"
+          ],
+          "type": "object"
+        },
+        "AgentHandoffImplementParams": {
+          "properties": {
+            "base": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "branch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "effort": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "env": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string"
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "parent_pane_id": {
+              "description": "Launcher pane in the destination workspace, when launched from Herdr.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "plan": {
+              "description": "Free-form markdown implementation plan.",
+              "type": "string"
+            },
+            "repo_root": {
+              "description": "Absolute path to the source Git repository or worktree on the server.",
+              "type": "string"
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "workspace_id",
+            "repo_root",
+            "kind",
+            "plan"
+          ],
+          "type": "object"
+        },
+        "AgentHandoffImplementReplyParams": {
+          "properties": {
+            "impl_id": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "impl_id",
+            "text"
+          ],
+          "type": "object"
+        },
         "AgentHandoffReviewParams": {
           "properties": {
             "effort": {
@@ -6462,6 +6550,54 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/AgentHandoffReviewParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.handoff_implement",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentHandoffImplementParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.handoff_implement.reply",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentHandoffImplementReplyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.handoff_implement.close",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentHandoffImplementCloseParams"
             }
           },
           "required": [
