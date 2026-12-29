@@ -113,6 +113,7 @@ impl HeadlessServer {
             self.host_shutdown_intent.get(),
         );
         manifest.active_implementations = self.app.capture_handoff_implementations();
+        manifest.deferred_impl_deliveries = self.app.capture_handoff_impl_deliveries();
         let mut import_child = match crate::server::handoff::spawn_handoff_import(
             import_exe.as_deref(),
             &socket_path,

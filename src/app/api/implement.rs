@@ -72,7 +72,9 @@ pub(crate) struct ImplWorktreeReadyEvent {
     pub(crate) request_id: String,
     pub(crate) params: AgentHandoffImplementParams,
     pub(crate) kind: Agent,
+    pub(crate) repo_key: String,
     pub(crate) source_repo_root: PathBuf,
+    pub(crate) checkout_key: PathBuf,
     pub(crate) worktree_path: PathBuf,
     pub(crate) branch: String,
     pub(crate) allocated: AllocatedImplFiles,
@@ -80,7 +82,7 @@ pub(crate) struct ImplWorktreeReadyEvent {
     pub(crate) respond_to: std::sync::mpsc::Sender<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ImplDeliveryKind {
     NeedsDecision,
     Finished,
@@ -115,7 +117,7 @@ enum SlotFileState {
     Inconclusive,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PendingImplDelivery {
     pub(crate) impl_id: String,
     pub(crate) kind: ImplDeliveryKind,
@@ -214,11 +216,23 @@ impl App {
             .unwrap_or("HEAD")
             .to_owned();
 
+        let branch_key = (space.key.clone(), branch.clone());
+        if self.pending_impl_branches.contains(&branch_key) {
+            cleanup_allocated_files(&allocated);
+            let _ = respond_to.send(encode_error(
+                id,
+                "implement_worktree_failed",
+                format!("implementer worktree creation for branch {branch} is already in progress"),
+            ));
+            return true;
+        }
+
         let worktree_path = match choose_impl_worktree_path(
             &self.state.worktree_directory,
             &space.repo_name,
             &branch,
             &allocated.impl_id,
+            &self.pending_impl_worktree_paths,
         ) {
             Ok(path) => path,
             Err(message) => {
@@ -227,6 +241,26 @@ impl App {
                 return true;
             }
         };
+        let checkout_key = crate::worktree::canonical_or_original(&worktree_path);
+        if self
+            .pending_api_worktree_creates
+            .contains_key(&checkout_key)
+            || self
+                .pending_api_worktree_remove_paths
+                .contains_key(&checkout_key)
+        {
+            cleanup_allocated_files(&allocated);
+            let _ = respond_to.send(encode_error(
+                id,
+                "worktree_operation_in_progress",
+                "worktree operation is already in progress for this checkout",
+            ));
+            return true;
+        }
+
+        self.pending_impl_branches.insert(branch_key);
+        self.pending_impl_worktree_paths
+            .insert(checkout_key.clone());
 
         let source_repo_root = info.repo_root;
         let event_tx = self.event_tx.clone();
@@ -234,7 +268,9 @@ impl App {
             request_id: id,
             params,
             kind,
+            repo_key: space.key,
             source_repo_root: source_repo_root.clone(),
+            checkout_key,
             worktree_path: worktree_path.clone(),
             branch: branch.clone(),
             allocated,
@@ -256,6 +292,9 @@ impl App {
             },
         );
         if let Err((ready, err)) = spawned {
+            self.pending_impl_worktree_paths.remove(&ready.checkout_key);
+            self.pending_impl_branches
+                .remove(&(ready.repo_key, ready.branch));
             cleanup_allocated_files(&ready.allocated);
             let _ = ready.respond_to.send(encode_error(
                 ready.request_id,
@@ -271,13 +310,19 @@ impl App {
             request_id: id,
             params,
             kind,
+            repo_key,
             source_repo_root,
+            checkout_key,
             worktree_path,
             branch,
             allocated,
             result,
             respond_to,
         } = ready;
+
+        self.pending_impl_worktree_paths.remove(&checkout_key);
+        self.pending_impl_branches
+            .remove(&(repo_key, branch.clone()));
 
         if let Err(err) = result {
             cleanup_allocated_files(&allocated);
@@ -530,6 +575,21 @@ impl App {
                     last_notified_report_hash: saved.last_notified_report_hash,
                 },
             );
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn capture_handoff_impl_deliveries(&self) -> Vec<PendingImplDelivery> {
+        self.deferred_impl_deliveries.clone()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn restore_handoff_impl_deliveries(&mut self, deliveries: Vec<PendingImplDelivery>) {
+        for mut item in deliveries {
+            if self.parse_pane_id(&item.parent_pane_id).is_some() {
+                item.retries = 0;
+                self.deferred_impl_deliveries.push(item);
+            }
         }
     }
 
@@ -844,6 +904,9 @@ impl App {
                 let report_state = inspect_slot_file(&pending.report_path);
                 if let Some(entry) = self.pending_implementations.get_mut(&update.pane_id) {
                     entry.notified_blocked = false;
+                    if matches!(question_state, SlotFileState::Empty) {
+                        entry.last_notified_question_hash = None;
+                    }
                 }
                 self.evict_stale_impl_deliveries(&impl_id, ImplDeliveryKind::Blocked);
 
@@ -929,7 +992,6 @@ impl App {
                         AgentState::Working | AgentState::Blocked
                     ) && !update.suppress_completion
                         && !notified_idle_without_update
-                        && last_question_hash.is_none()
                         && !notified_finished;
                     if finished_turn_without_update {
                         let snapshot = {
@@ -1643,9 +1705,13 @@ fn choose_impl_worktree_path(
     repo_name: &str,
     branch: &str,
     impl_id: &str,
+    reserved_paths: &std::collections::HashSet<PathBuf>,
 ) -> Result<PathBuf, String> {
+    let is_available = |path: &Path| {
+        !path.exists() && !reserved_paths.contains(&crate::worktree::canonical_or_original(path))
+    };
     let primary = crate::worktree::default_checkout_path(worktree_root, repo_name, branch);
-    if !primary.exists() {
+    if is_available(&primary) {
         return Ok(primary);
     }
     let fallback = crate::worktree::default_checkout_path(
@@ -1653,11 +1719,11 @@ fn choose_impl_worktree_path(
         repo_name,
         &format!("{branch}-{impl_id}"),
     );
-    if !fallback.exists() {
+    if is_available(&fallback) {
         return Ok(fallback);
     }
     Err(format!(
-        "worktree path {} already exists",
+        "worktree path {} already exists or is already being created",
         primary.display()
     ))
 }
@@ -2741,9 +2807,15 @@ mod tests {
 
         let info = crate::workspace::git_worktree_info(&repo).unwrap();
         let space = crate::workspace::git_space_metadata(&repo).unwrap();
-        let existing_wt =
-            choose_impl_worktree_path(&wt_root, &space.repo_name, "feat/preexisting", "impl-1")
-                .unwrap();
+        let empty_reserved = std::collections::HashSet::new();
+        let existing_wt = choose_impl_worktree_path(
+            &wt_root,
+            &space.repo_name,
+            "feat/preexisting",
+            "impl-1",
+            &empty_reserved,
+        )
+        .unwrap();
         let err = provision_isolated_impl_worktree(
             &info.repo_root,
             &existing_wt,
@@ -2766,9 +2838,14 @@ mod tests {
             std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-            let hook_wt =
-                choose_impl_worktree_path(&wt_root, &space.repo_name, "feat/hook-fail", "impl-2")
-                    .unwrap();
+            let hook_wt = choose_impl_worktree_path(
+                &wt_root,
+                &space.repo_name,
+                "feat/hook-fail",
+                "impl-2",
+                &empty_reserved,
+            )
+            .unwrap();
             assert!(provision_isolated_impl_worktree(
                 &info.repo_root,
                 &hook_wt,
@@ -3015,6 +3092,224 @@ mod tests {
         let retry_delivered = recv_submitted(&mut parent_rx).await;
         assert!(retry_delivered.contains("[impl-9] needs decision"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stalled_turn_after_direct_tab_answer_delivers_idle_without_update() {
+        let dir = unique_temp_dir("direct-stall");
+        let mut next_seq = 1;
+        let files = allocate_impl_files(&dir, &mut next_seq, "# Plan").unwrap();
+        let (mut app, _parent_pane, parent_public_id, _parent_tid, mut parent_rx) =
+            test_app_with_parent_runtime();
+
+        let impl_tab = app.state.workspaces[0].test_add_tab(Some("Impl · direct-stall"));
+        app.state.ensure_test_terminals();
+        let impl_pane = app.state.workspaces[0].tabs[impl_tab].root_pane;
+        let impl_public_id = app.public_pane_id(0, impl_pane).unwrap();
+        app.pending_implementations.insert(
+            impl_pane,
+            make_pending(
+                &files.impl_id,
+                Some(parent_public_id),
+                &impl_public_id,
+                &files,
+            ),
+        );
+
+        // 1. Question delivered.
+        std::fs::write(&files.question_path, "Need decision on A/B").unwrap();
+        app.handle_impl_pane_state_update(&make_update(
+            impl_pane,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        assert!(recv_submitted(&mut parent_rx)
+            .await
+            .contains("needs decision"));
+
+        // 2. User answers directly in tab; implementer truncates question.md and stalls without report.
+        app.handle_impl_pane_state_update(&make_update(
+            impl_pane,
+            AgentState::Idle,
+            AgentState::Working,
+            false,
+        ));
+        std::fs::write(&files.question_path, "").unwrap();
+        app.handle_impl_pane_state_update(&make_update(
+            impl_pane,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        let delivered = recv_submitted(&mut parent_rx).await;
+        assert!(delivered.contains("idle without update"), "{delivered}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deferred_deliveries_survive_live_server_handoff() {
+        let dir = unique_temp_dir("handoff-queued");
+        let mut next_seq = 1;
+        let files = allocate_impl_files(&dir, &mut next_seq, "# Plan").unwrap();
+        let (mut old_app, _old_parent, old_parent_pub, old_parent_tid, _old_rx) =
+            test_app_with_parent_runtime();
+        old_app
+            .state
+            .terminals
+            .get_mut(&old_parent_tid)
+            .unwrap()
+            .state = AgentState::Working;
+
+        let impl_tab = old_app.state.workspaces[0].test_add_tab(Some("Impl · queued"));
+        old_app.state.ensure_test_terminals();
+        let old_pane = old_app.state.workspaces[0].tabs[impl_tab].root_pane;
+        let old_impl_pub = old_app.public_pane_id(0, old_pane).unwrap();
+        old_app.pending_implementations.insert(
+            old_pane,
+            make_pending(&files.impl_id, Some(old_parent_pub), &old_impl_pub, &files),
+        );
+
+        // Implementer finishes while parent is Working -> notification queued in deferred_impl_deliveries.
+        std::fs::write(&files.report_path, "## Summary\nDone.").unwrap();
+        old_app.handle_impl_pane_state_update(&make_update(
+            old_pane,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        assert_eq!(old_app.deferred_impl_deliveries.len(), 1);
+
+        let captured_impls = old_app.capture_handoff_implementations();
+        let captured_deliveries = old_app.capture_handoff_impl_deliveries();
+        let deliveries_json = serde_json::to_string(&captured_deliveries).unwrap();
+        let decoded_deliveries: Vec<PendingImplDelivery> =
+            serde_json::from_str(&deliveries_json).unwrap();
+
+        let (mut new_app, new_parent, _new_parent_pub, new_parent_tid, mut new_parent_rx) =
+            test_app_with_parent_runtime();
+        new_app.state.workspaces[0].id = old_app.state.workspaces[0].id.clone();
+        new_app
+            .state
+            .terminals
+            .get_mut(&new_parent_tid)
+            .unwrap()
+            .state = AgentState::Working;
+        let new_tab = new_app.state.workspaces[0].test_add_tab(Some("Impl · queued"));
+        new_app.state.ensure_test_terminals();
+        let new_pane = new_app.state.workspaces[0].tabs[new_tab].root_pane;
+        new_app
+            .state
+            .pane_id_aliases
+            .insert(captured_impls[0].pane_raw_id, new_pane);
+
+        new_app.restore_handoff_implementations(captured_impls);
+        new_app.restore_handoff_impl_deliveries(decoded_deliveries);
+        assert_eq!(new_app.deferred_impl_deliveries.len(), 1);
+
+        // Parent becomes Idle after handoff -> queued finished callback is delivered!
+        new_app
+            .state
+            .terminals
+            .get_mut(&new_parent_tid)
+            .unwrap()
+            .state = AgentState::Idle;
+        new_app.handle_impl_pane_state_update(&make_update(
+            new_parent,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        let delivered = recv_submitted(&mut new_parent_rx).await;
+        assert!(delivered.contains("[impl-1] finished"), "{delivered}");
+        assert!(new_app.deferred_impl_deliveries.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_launches_reserve_branches_and_colliding_worktree_paths() {
+        let dir = unique_temp_dir("concurrent-wt");
+        let repo = dir.join("repo");
+        let wt_root = dir.join("worktrees");
+        init_test_repo(&repo);
+
+        let (mut app, _parent_pane, parent_public_id, _parent_tid, _parent_rx) =
+            test_app_with_parent_runtime();
+        app.state.worktree_directory = wt_root.clone();
+        let workspace_id = app.public_workspace_id(0);
+
+        let make_req = |id: &str, branch: &str| Request {
+            id: id.into(),
+            method: crate::api::schema::Method::AgentHandoffImplement(
+                AgentHandoffImplementParams {
+                    parent_pane_id: Some(parent_public_id.clone()),
+                    workspace_id: workspace_id.clone(),
+                    repo_root: repo.to_string_lossy().into_owned(),
+                    kind: "codex".into(),
+                    plan: "# Plan\nShip feature.".into(),
+                    branch: Some(branch.into()),
+                    base: Some("HEAD".into()),
+                    model: None,
+                    effort: None,
+                    env: None,
+                },
+            ),
+        };
+
+        // 1. Overlapping same-branch launches: second is rejected immediately without
+        //    touching or deleting the first launch's worktree.
+        let (tx1, _rx1) = std::sync::mpsc::channel();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        assert!(app.handle_deferred_implement_api_request(make_req("r1", "feat/same"), tx1));
+        assert!(app.handle_deferred_implement_api_request(make_req("r2", "feat/same"), tx2));
+        let dup_resp = rx2.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(dup_resp.contains("already in progress"), "{dup_resp}");
+
+        let ev1 = tokio::time::timeout(Duration::from_secs(5), app.event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let AppEvent::ImplWorktreeReady(r1) = ev1 else {
+            panic!("expected ImplWorktreeReady");
+        };
+        assert!(r1.result.is_ok(), "{:?}", r1.result);
+        assert!(r1.worktree_path.join("README.md").is_file());
+        app.pending_impl_worktree_paths.remove(&r1.checkout_key);
+        app.pending_impl_branches
+            .remove(&(r1.repo_key.clone(), r1.branch.clone()));
+
+        // 2. Overlapping distinct branches with colliding slug (`feat/a-b` and `feat/a/b`):
+        //    reservation assigns distinct checkout paths and BOTH succeed cleanly.
+        let (tx3, _rx3) = std::sync::mpsc::channel();
+        let (tx4, _rx4) = std::sync::mpsc::channel();
+        assert!(app.handle_deferred_implement_api_request(make_req("r3", "feat/a-b"), tx3));
+        assert!(app.handle_deferred_implement_api_request(make_req("r4", "feat/a/b"), tx4));
+
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            let ev = tokio::time::timeout(Duration::from_secs(5), app.event_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let AppEvent::ImplWorktreeReady(ready) = ev else {
+                panic!("expected ImplWorktreeReady");
+            };
+            results.push(ready);
+        }
+        assert_ne!(results[0].worktree_path, results[1].worktree_path);
+        for ready in &results {
+            assert!(ready.result.is_ok(), "{:?}", ready.result);
+            assert!(ready.worktree_path.join("README.md").is_file());
+            rollback_impl_worktree(&ready.source_repo_root, &ready.worktree_path, &ready.branch);
+            cleanup_allocated_files(&ready.allocated);
+        }
+
+        rollback_impl_worktree(&r1.source_repo_root, &r1.worktree_path, &r1.branch);
+        cleanup_allocated_files(&r1.allocated);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

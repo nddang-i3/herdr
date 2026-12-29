@@ -173,6 +173,9 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         app.restore_handoff_implementations(std::mem::take(
             &mut received.manifest.active_implementations,
         ));
+        app.restore_handoff_impl_deliveries(std::mem::take(
+            &mut received.manifest.deferred_impl_deliveries,
+        ));
         crate::server::handoff::report_restored(&mut received.stream)?;
         if std::env::var("HERDR_TEST_HANDOFF_IMPORT_FAIL").as_deref() == Ok("after_restored") {
             return Err(io::Error::other(
