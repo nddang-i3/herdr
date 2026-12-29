@@ -234,11 +234,13 @@ fn handoff_review_preserves_explicit_targets_and_constraints() {
         "Fix the cache",
         "--constraint",
         "Keep the API",
+        "--keep-open",
     ];
     let Operation::HandoffReview(review) = parse(&args).unwrap() else {
         panic!("expected a review handoff")
     };
     assert_eq!(review.kind, "claude");
+    assert!(review.keep_open);
     assert_eq!(review.model.as_deref(), Some("opus"));
     assert_eq!(review.effort.as_deref(), Some("high"));
     assert_eq!(review.worktree, path);
@@ -271,6 +273,7 @@ fn handoff_review_preserves_explicit_targets_and_constraints() {
         panic!("expected a review handoff")
     };
     assert_eq!(review.kind, "codex");
+    assert!(!review.keep_open);
     assert_eq!(review.intent, ["Simplify formatting", "Preserve zero"]);
     assert_eq!(
         review.target,

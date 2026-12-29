@@ -26,6 +26,7 @@ pub(crate) struct PendingReviewReport {
     pub(crate) requested_effort: Option<String>,
     pub(crate) target_summary: String,
     pub(crate) report_path: PathBuf,
+    pub(crate) keep_open: bool,
     pub(crate) notified_blocked: bool,
     pub(crate) notified_idle_without_report: bool,
 }
@@ -177,6 +178,7 @@ impl App {
                             requested_effort: trimmed_effort,
                             target_summary,
                             report_path,
+                            keep_open: params.keep_open,
                             notified_blocked: false,
                             notified_idle_without_report: false,
                         },
@@ -262,13 +264,16 @@ impl App {
                         &pending.reviewer_pane_id,
                         Some(&pending.report_path),
                     );
-                    self.deliver_or_queue_review_notification(
+                    let delivered = self.deliver_or_queue_review_notification(
                         pending.review_id,
                         ReviewDeliveryKind::Finished,
                         pending.parent_pane_id,
                         message,
                         0,
                     );
+                    if delivered && !update.agent_released && !pending.keep_open {
+                        self.close_completed_reviewer_tab(update.pane_id);
+                    }
                 } else if update.agent_released {
                     let pending = self
                         .pending_review_reports
@@ -521,6 +526,54 @@ impl App {
         (model, effort)
     }
 
+    fn close_completed_reviewer_tab(&mut self, reviewer_pane: crate::layout::PaneId) {
+        let Some((ws_idx, tab_idx)) = self.find_tab_for_sole_pane(reviewer_pane) else {
+            return;
+        };
+        let Some(ws) = self.state.workspaces.get(ws_idx) else {
+            return;
+        };
+        if ws.tabs.len() <= 1 {
+            return;
+        }
+        let Some(tab_id) = self.public_tab_id(ws_idx, tab_idx) else {
+            return;
+        };
+        let workspace_id = self.public_workspace_id(ws_idx);
+        let terminal_ids = self.state.terminal_ids_for_tab(ws_idx, tab_idx);
+        let Some(ws) = self.state.workspaces.get_mut(ws_idx) else {
+            return;
+        };
+        if !ws.close_tab(tab_idx) {
+            return;
+        }
+        self.state.remove_plugin_pane_records([reviewer_pane]);
+        self.state.remove_unattached_terminal_ids(terminal_ids);
+        self.shutdown_detached_terminal_runtimes();
+        self.schedule_session_save();
+        self.emit_event(crate::api::schema::EventEnvelope {
+            event: crate::api::schema::EventKind::TabClosed,
+            data: crate::api::schema::EventData::TabClosed {
+                tab_id,
+                workspace_id,
+            },
+        });
+        self.render_dirty.request_generic();
+        self.render_notify.notify_one();
+    }
+
+    fn find_tab_for_sole_pane(&self, pane_id: crate::layout::PaneId) -> Option<(usize, usize)> {
+        for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+            for (tab_idx, tab) in ws.tabs.iter().enumerate() {
+                let panes = tab.layout.pane_ids();
+                if panes.len() == 1 && panes[0] == pane_id {
+                    return Some((ws_idx, tab_idx));
+                }
+            }
+        }
+        None
+    }
+
     fn deliver_or_queue_review_notification(
         &mut self,
         review_id: String,
@@ -528,13 +581,13 @@ impl App {
         parent_pane_id: String,
         message: String,
         retries: u8,
-    ) {
+    ) -> bool {
         if kind.is_terminal() {
             self.deferred_review_deliveries
                 .retain(|item| !(item.review_id == review_id && !item.kind.is_terminal()));
         }
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&parent_pane_id) else {
-            return;
+            return false;
         };
         let Some(terminal_id) = self
             .state
@@ -543,10 +596,10 @@ impl App {
             .and_then(|ws| ws.terminal_id(pane_id))
             .cloned()
         else {
-            return;
+            return false;
         };
         let Some(terminal) = self.state.terminals.get(&terminal_id) else {
-            return;
+            return false;
         };
         if matches!(terminal.state, AgentState::Blocked | AgentState::Working)
             || terminal.managed_agent_launch_pending()
@@ -558,24 +611,25 @@ impl App {
                 message,
                 retries,
             });
-            return;
+            return true;
         }
         let Some(expected_agent) = terminal.effective_known_agent() else {
-            return;
+            return false;
         };
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
-            return;
+            return false;
         };
         if !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
-            return;
+            return false;
         }
-        if let Err(err) = super::agents::queue_agent_prompt_submission(
+        match super::agents::queue_agent_prompt_submission(
             runtime,
             Some(expected_agent),
             &message,
             None,
         ) {
-            if err.contains("queue is full") && retries < MAX_DELIVERY_RETRIES {
+            Ok(_) => true,
+            Err(err) if err.contains("queue is full") && retries < MAX_DELIVERY_RETRIES => {
                 let retry_parent = parent_pane_id.clone();
                 self.deferred_review_deliveries.push(PendingReviewDelivery {
                     review_id,
@@ -585,12 +639,15 @@ impl App {
                     retries: retries + 1,
                 });
                 self.schedule_review_delivery_retry(retry_parent);
-            } else {
+                true
+            }
+            Err(err) => {
                 tracing::warn!(
                     parent_pane_id = %parent_pane_id,
                     err = %err,
                     "failed to deliver review completion notification"
                 );
+                false
             }
         }
     }
@@ -1185,6 +1242,7 @@ mod tests {
             effort: Some(" high ".into()),
             env: Some(" uv run ".into()),
             intent: vec!["Improve caching".into(), "Keep the API stable".into()],
+            keep_open: false,
         };
         let report_path = Path::new("/tmp/herdr-reviews-501/review-1.md");
         let expected = "\n\n**Review ID:** `review-1`\n**Target:** `/work trees/feature`, branch `feature` vs `master`\n**Report file:** `/tmp/herdr-reviews-501/review-1.md`\n**Env:** uv run\n\n**Intent & Constraints:**\n- Improve caching\n- Keep the API stable\n";
@@ -1316,6 +1374,7 @@ mod tests {
                 effort: None,
                 env: None,
                 intent: vec!["Intent one".into(), "Intent two".into()],
+                keep_open: false,
             };
 
             let mut p = base_params.clone();
@@ -1361,6 +1420,7 @@ mod tests {
                 effort: None,
                 env: None,
                 intent: (0..count).map(|i| format!("intent {i}")).collect(),
+                keep_open: false,
             };
             assert_eq!(
                 validate_review_params(&p).is_ok(),
@@ -1392,6 +1452,7 @@ mod tests {
                     "Fix `backticks` and $vars".into(),
                     "Keep \"quotes\" & 'apostrophes'".into(),
                 ],
+                keep_open: false,
             };
             for kind in [Agent::Codex, Agent::Claude, Agent::Antigravity] {
                 let (label, target_plain, argv) =
@@ -1597,6 +1658,7 @@ mod tests {
                     requested_effort: Some("xhigh".into()),
                     target_summary: "branch feat/demo vs main".into(),
                     report_path: path,
+                    keep_open: false,
                     notified_blocked: false,
                     notified_idle_without_report: false,
                 },
@@ -1742,6 +1804,7 @@ mod tests {
                 requested_effort: None,
                 target_summary: "uncommitted changes".into(),
                 report_path: path6,
+                keep_open: false,
                 notified_blocked: false,
                 notified_idle_without_report: false,
             },
@@ -1826,5 +1889,118 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn auto_close_closes_finished_reviewer_tab_and_respects_keep_open_and_safety_guards() {
+        let dir = unique_temp_dir("auto-close");
+        let mut next_seq = 1;
+        let (id1, path1) = allocate_review_report(&dir, &mut next_seq).unwrap();
+        let (id2, path2) = allocate_review_report(&dir, &mut next_seq).unwrap();
+        let (id3, path3) = allocate_review_report(&dir, &mut next_seq).unwrap();
+
+        let (mut app, _parent_pane, parent_public_id, parent_tid, mut parent_rx) =
+            test_app_with_parent_runtime();
+
+        // Add 3 reviewer tabs alongside the parent tab (total 4 tabs in workspace 0).
+        let tab1 = app.state.workspaces[0].test_add_tab(Some("Review · auto"));
+        let tab2 = app.state.workspaces[0].test_add_tab(Some("Review · keep"));
+        let tab3 = app.state.workspaces[0].test_add_tab(Some("Review · orphan"));
+        app.state.ensure_test_terminals();
+
+        let r1 = app.state.workspaces[0].tabs[tab1].root_pane;
+        let r2 = app.state.workspaces[0].tabs[tab2].root_pane;
+        let r3 = app.state.workspaces[0].tabs[tab3].root_pane;
+
+        for (pane, id, path, keep_open, label) in [
+            (r1, id1, path1.clone(), false, "w1:p2"),
+            (r2, id2, path2.clone(), true, "w1:p3"),
+            (r3, id3, path3.clone(), false, "w1:p4"),
+        ] {
+            app.pending_review_reports.insert(
+                pane,
+                PendingReviewReport {
+                    review_id: id,
+                    parent_pane_id: parent_public_id.clone(),
+                    reviewer_pane_id: label.into(),
+                    harness_label: "codex".into(),
+                    requested_model: Some("gpt-6.2-sol".into()),
+                    requested_effort: Some("xhigh".into()),
+                    target_summary: "branch feat/demo vs main".into(),
+                    report_path: path,
+                    keep_open,
+                    notified_blocked: false,
+                    notified_idle_without_report: false,
+                },
+            );
+        }
+
+        // 1. Blocked reviewer tab must stay open.
+        app.handle_review_pane_state_update(&make_update(
+            r1,
+            AgentState::Working,
+            AgentState::Blocked,
+            false,
+        ));
+        assert!(app.find_pane(r1).is_some());
+        let _ = recv_submitted(&mut parent_rx).await;
+
+        // 2. Finished reviewer with keep_open=false delivers notification AND auto-closes its tab.
+        std::fs::write(&path1, "No findings.\n").unwrap();
+        app.handle_review_pane_state_update(&make_update(
+            r1,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        assert!(
+            app.find_pane(r1).is_none(),
+            "finished reviewer tab should auto-close"
+        );
+        assert!(app.deferred_review_deliveries.is_empty());
+        let msg = recv_submitted(&mut parent_rx).await;
+        assert!(msg.contains("[review-1] finished"));
+        // Closing must not emit any stray closed alert.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(350), parent_rx.recv())
+                .await
+                .is_err()
+        );
+
+        // 3. Finished reviewer with keep_open=true delivers notification and stays open.
+        std::fs::write(&path2, "No findings.\n").unwrap();
+        app.handle_review_pane_state_update(&make_update(
+            r2,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        assert!(
+            app.find_pane(r2).is_some(),
+            "keep_open reviewer tab must stay open"
+        );
+        let msg2 = recv_submitted(&mut parent_rx).await;
+        assert!(msg2.contains("[review-2] finished"));
+
+        // 4. Finished reviewer whose parent exited to a plain shell stays open so report isn't lost.
+        app.state
+            .terminals
+            .get_mut(&parent_tid)
+            .unwrap()
+            .detected_agent = None;
+        std::fs::write(&path3, "No findings.\n").unwrap();
+        app.handle_review_pane_state_update(&make_update(
+            r3,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        assert!(
+            app.find_pane(r3).is_some(),
+            "reviewer tab must stay open when parent could not receive notification"
+        );
+        assert!(parent_rx.try_recv().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
