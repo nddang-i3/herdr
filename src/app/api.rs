@@ -117,7 +117,7 @@ impl App {
         }
 
         if let AppEvent::RetryReviewDelivery { parent_pane_id } = ev {
-            self.flush_deferred_review_deliveries(&parent_pane_id);
+            self.handle_review_delivery_retry(&parent_pane_id);
             return Vec::new();
         }
 
