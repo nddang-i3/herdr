@@ -85,6 +85,8 @@ pub enum AppEvent {
     WorktreeRuntimeRestoreFailed { pane_id: PaneId, operation_id: u64 },
     /// Retry queued review completion notifications after a full parent input queue.
     RetryReviewDelivery { parent_pane_id: String },
+    /// Auto-close a completed reviewer tab after the parent PTY acknowledges notification delivery.
+    CloseCompletedReviewerTab { pane_id: PaneId },
     /// Process detection identified an agent before its screen state was confirmed.
     AgentProcessDetected {
         pane_id: PaneId,

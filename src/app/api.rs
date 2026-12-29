@@ -120,6 +120,10 @@ impl App {
             self.handle_review_delivery_retry(&parent_pane_id);
             return Vec::new();
         }
+        if let AppEvent::CloseCompletedReviewerTab { pane_id } = ev {
+            self.close_completed_reviewer_tab(pane_id);
+            return Vec::new();
+        }
 
         if let AppEvent::GitStatusRefreshed {
             results,

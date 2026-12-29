@@ -36,6 +36,7 @@ pub(crate) enum ReviewDeliveryKind {
     Finished,
     Blocked,
     IdleWithoutReport,
+    ExitedWithPartialReport,
     ExitedWithoutReport,
     ClosedWithPartialReport,
     ClosedWithoutReport,
@@ -46,11 +47,19 @@ impl ReviewDeliveryKind {
         matches!(
             self,
             Self::Finished
+                | Self::ExitedWithPartialReport
                 | Self::ExitedWithoutReport
                 | Self::ClosedWithPartialReport
                 | Self::ClosedWithoutReport
         )
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportFileState {
+    Empty,
+    HasText,
+    Inconclusive,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +69,7 @@ pub(crate) struct PendingReviewDelivery {
     pub(crate) parent_pane_id: String,
     pub(crate) message: String,
     pub(crate) retries: u8,
+    pub(crate) close_reviewer_pane: Option<crate::layout::PaneId>,
 }
 
 impl App {
@@ -208,14 +218,15 @@ impl App {
                 pending.requested_effort.clone(),
             ),
         };
-        let (kind, report_path) = if report_file_has_content(&pending.report_path) {
-            (
-                ReviewDeliveryKind::Finished,
+        let (kind, report_path) = match inspect_report_file(&pending.report_path) {
+            ReportFileState::HasText | ReportFileState::Inconclusive => (
+                ReviewDeliveryKind::ExitedWithPartialReport,
                 Some(pending.report_path.as_path()),
-            )
-        } else {
-            remove_empty_placeholder(&pending.report_path);
-            (ReviewDeliveryKind::ExitedWithoutReport, None)
+            ),
+            ReportFileState::Empty => {
+                remove_empty_placeholder(&pending.report_path);
+                (ReviewDeliveryKind::ExitedWithoutReport, None)
+            }
         };
         let message = format_review_status_message(
             &pending.review_id,
@@ -233,6 +244,7 @@ impl App {
             pending.parent_pane_id,
             message,
             0,
+            None,
         );
     }
 
@@ -243,8 +255,8 @@ impl App {
             let notified_idle_without_report = pending.notified_idle_without_report;
 
             if update.state == AgentState::Idle || update.agent_released {
-                let has_content = report_file_has_content(&pending.report_path);
-                if has_content {
+                let report_state = inspect_report_file(&pending.report_path);
+                if report_state == ReportFileState::HasText {
                     let pending = self
                         .pending_review_reports
                         .remove(&update.pane_id)
@@ -264,22 +276,30 @@ impl App {
                         &pending.reviewer_pane_id,
                         Some(&pending.report_path),
                     );
-                    let delivered = self.deliver_or_queue_review_notification(
+                    let close_reviewer_pane =
+                        (!update.agent_released && !pending.keep_open).then_some(update.pane_id);
+                    self.deliver_or_queue_review_notification(
                         pending.review_id,
                         ReviewDeliveryKind::Finished,
                         pending.parent_pane_id,
                         message,
                         0,
+                        close_reviewer_pane,
                     );
-                    if delivered && !update.agent_released && !pending.keep_open {
-                        self.close_completed_reviewer_tab(update.pane_id);
-                    }
                 } else if update.agent_released {
                     let pending = self
                         .pending_review_reports
                         .remove(&update.pane_id)
                         .expect("pending review report was just checked");
-                    remove_empty_placeholder(&pending.report_path);
+                    let (kind, report_path) = if report_state == ReportFileState::Inconclusive {
+                        (
+                            ReviewDeliveryKind::ExitedWithPartialReport,
+                            Some(pending.report_path.as_path()),
+                        )
+                    } else {
+                        remove_empty_placeholder(&pending.report_path);
+                        (ReviewDeliveryKind::ExitedWithoutReport, None)
+                    };
                     let (resolved_model, resolved_effort) = self.resolve_review_model_and_effort(
                         update.ws_idx,
                         update.pane_id,
@@ -287,20 +307,21 @@ impl App {
                     );
                     let message = format_review_status_message(
                         &pending.review_id,
-                        ReviewDeliveryKind::ExitedWithoutReport,
+                        kind,
                         &pending.harness_label,
                         resolved_model.as_deref(),
                         resolved_effort.as_deref(),
                         &pending.target_summary,
                         &pending.reviewer_pane_id,
-                        None,
+                        report_path,
                     );
                     self.deliver_or_queue_review_notification(
                         pending.review_id,
-                        ReviewDeliveryKind::ExitedWithoutReport,
+                        kind,
                         pending.parent_pane_id,
                         message,
                         0,
+                        None,
                     );
                 } else {
                     if let Some(entry) = self.pending_review_reports.get_mut(&update.pane_id) {
@@ -344,6 +365,7 @@ impl App {
                             pending_snapshot.parent_pane_id,
                             message,
                             0,
+                            None,
                         );
                     }
                 }
@@ -385,6 +407,7 @@ impl App {
                         pending_snapshot.parent_pane_id,
                         message,
                         0,
+                        None,
                     );
                 }
             } else {
@@ -428,14 +451,15 @@ impl App {
             let Some(pending) = self.pending_review_reports.remove(&reviewer_pane) else {
                 continue;
             };
-            let (kind, report_path) = if report_file_has_content(&pending.report_path) {
-                (
+            let (kind, report_path) = match inspect_report_file(&pending.report_path) {
+                ReportFileState::HasText | ReportFileState::Inconclusive => (
                     ReviewDeliveryKind::ClosedWithPartialReport,
                     Some(pending.report_path.as_path()),
-                )
-            } else {
-                remove_empty_placeholder(&pending.report_path);
-                (ReviewDeliveryKind::ClosedWithoutReport, None)
+                ),
+                ReportFileState::Empty => {
+                    remove_empty_placeholder(&pending.report_path);
+                    (ReviewDeliveryKind::ClosedWithoutReport, None)
+                }
             };
             let message = format_review_status_message(
                 &pending.review_id,
@@ -453,6 +477,7 @@ impl App {
                 pending.parent_pane_id,
                 message,
                 0,
+                None,
             );
         }
 
@@ -526,7 +551,7 @@ impl App {
         (model, effort)
     }
 
-    fn close_completed_reviewer_tab(&mut self, reviewer_pane: crate::layout::PaneId) {
+    pub(crate) fn close_completed_reviewer_tab(&mut self, reviewer_pane: crate::layout::PaneId) {
         let Some((ws_idx, tab_idx)) = self.find_tab_for_sole_pane(reviewer_pane) else {
             return;
         };
@@ -574,6 +599,27 @@ impl App {
         None
     }
 
+    fn spawn_reviewer_close_on_submission_ack(
+        &self,
+        completion: std::sync::mpsc::Receiver<std::io::Result<()>>,
+        reviewer_panes: Vec<crate::layout::PaneId>,
+    ) {
+        if reviewer_panes.is_empty() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let event_tx = self.event_tx.clone();
+        handle.spawn_blocking(move || {
+            if matches!(completion.recv(), Ok(Ok(()))) {
+                for pane_id in reviewer_panes {
+                    let _ = event_tx.blocking_send(AppEvent::CloseCompletedReviewerTab { pane_id });
+                }
+            }
+        });
+    }
+
     fn deliver_or_queue_review_notification(
         &mut self,
         review_id: String,
@@ -581,6 +627,7 @@ impl App {
         parent_pane_id: String,
         message: String,
         retries: u8,
+        close_reviewer_pane: Option<crate::layout::PaneId>,
     ) -> bool {
         if kind.is_terminal() {
             self.deferred_review_deliveries
@@ -610,6 +657,7 @@ impl App {
                 parent_pane_id,
                 message,
                 retries,
+                close_reviewer_pane,
             });
             return true;
         }
@@ -628,8 +676,15 @@ impl App {
             &message,
             None,
         ) {
-            Ok(_) => true,
-            Err(err) if err.contains("queue is full") && retries < MAX_DELIVERY_RETRIES => {
+            Ok(completion) => {
+                if let Some(reviewer_pane) = close_reviewer_pane {
+                    self.spawn_reviewer_close_on_submission_ack(completion, vec![reviewer_pane]);
+                }
+                true
+            }
+            Err(super::agents::PromptSubmissionError::QueueFull(_))
+                if retries < MAX_DELIVERY_RETRIES =>
+            {
                 let retry_parent = parent_pane_id.clone();
                 self.deferred_review_deliveries.push(PendingReviewDelivery {
                     review_id,
@@ -637,6 +692,7 @@ impl App {
                     parent_pane_id,
                     message,
                     retries: retries + 1,
+                    close_reviewer_pane,
                 });
                 self.schedule_review_delivery_retry(retry_parent);
                 true
@@ -644,7 +700,7 @@ impl App {
             Err(err) => {
                 tracing::warn!(
                     parent_pane_id = %parent_pane_id,
-                    err = %err,
+                    err = %err.into_message(),
                     "failed to deliver review completion notification"
                 );
                 false
@@ -721,13 +777,20 @@ impl App {
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
             return;
         };
-        if let Err(err) = super::agents::queue_agent_prompt_submission(
+        match super::agents::queue_agent_prompt_submission(
             runtime,
             Some(expected_agent),
             &combined,
             None,
         ) {
-            if err.contains("queue is full") {
+            Ok(completion) => {
+                let close_panes: Vec<_> = ready
+                    .into_iter()
+                    .filter_map(|item| item.close_reviewer_pane)
+                    .collect();
+                self.spawn_reviewer_close_on_submission_ack(completion, close_panes);
+            }
+            Err(super::agents::PromptSubmissionError::QueueFull(_)) => {
                 let mut requeued = false;
                 for mut item in ready {
                     if item.retries < MAX_DELIVERY_RETRIES {
@@ -739,10 +802,11 @@ impl App {
                 if requeued {
                     self.schedule_review_delivery_retry(parent_pane_id.to_owned());
                 }
-            } else {
+            }
+            Err(err) => {
                 tracing::warn!(
                     parent_pane_id = %parent_pane_id,
-                    err = %err,
+                    err = %err.into_message(),
                     "failed to deliver queued review notifications"
                 );
             }
@@ -880,14 +944,16 @@ fn open_regular_report_file(path: &Path) -> Option<(std::fs::File, u64)> {
     Some((file, opened_meta.len()))
 }
 
-fn report_file_has_content(path: &Path) -> bool {
+fn inspect_report_file(path: &Path) -> ReportFileState {
     let Some((mut file, file_len)) = open_regular_report_file(path) else {
-        return false;
+        return ReportFileState::Empty;
     };
     let mut chunk = [0u8; REPORT_READ_CHUNK_BYTES];
     let mut carry = [0u8; 4];
     let mut carry_len = 0usize;
     let mut total_read = 0u64;
+    let mut saw_non_whitespace = false;
+    let mut reached_eof = false;
 
     while total_read < MAX_REPORT_SCAN_BYTES {
         let remaining = (MAX_REPORT_SCAN_BYTES - total_read) as usize;
@@ -897,36 +963,38 @@ fn report_file_has_content(path: &Path) -> bool {
         }
         let n = match file.read(&mut chunk[carry_len..carry_len + to_read]) {
             Ok(0) => {
-                // EOF reached with only whitespace (or trailing incomplete UTF-8).
-                return false;
+                reached_eof = true;
+                break;
             }
             Ok(n) => n,
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return false,
+            Err(_) => return ReportFileState::Empty,
         };
         total_read += n as u64;
         let len = carry_len + n;
         let slice = &chunk[..len];
         match std::str::from_utf8(slice) {
             Ok(text) => {
-                if !text.trim().is_empty() {
-                    return true;
+                if !saw_non_whitespace && !text.trim().is_empty() {
+                    saw_non_whitespace = true;
                 }
                 carry_len = 0;
             }
             Err(err) => {
                 if err.error_len().is_some() {
-                    return false;
+                    return ReportFileState::Empty;
                 }
                 let valid_len = err.valid_up_to();
-                if let Ok(text) = std::str::from_utf8(&slice[..valid_len]) {
-                    if !text.trim().is_empty() {
-                        return true;
+                if !saw_non_whitespace {
+                    if let Ok(text) = std::str::from_utf8(&slice[..valid_len]) {
+                        if !text.trim().is_empty() {
+                            saw_non_whitespace = true;
+                        }
                     }
                 }
                 let tail = &slice[valid_len..];
                 if tail.len() > carry.len() {
-                    return false;
+                    return ReportFileState::Empty;
                 }
                 carry[..tail.len()].copy_from_slice(tail);
                 carry_len = tail.len();
@@ -934,9 +1002,19 @@ fn report_file_has_content(path: &Path) -> bool {
         }
     }
 
-    // Reached the bounded scan cap after valid UTF-8 whitespace with unread bytes remaining:
-    // treat as inconclusive/present rather than falsely reporting the file missing.
-    file_len > total_read
+    if reached_eof {
+        if carry_len > 0 || !saw_non_whitespace {
+            ReportFileState::Empty
+        } else {
+            ReportFileState::HasText
+        }
+    } else if saw_non_whitespace {
+        ReportFileState::HasText
+    } else if file_len > total_read {
+        ReportFileState::Inconclusive
+    } else {
+        ReportFileState::Empty
+    }
 }
 
 fn remove_empty_placeholder(path: &Path) {
@@ -973,6 +1051,7 @@ fn format_review_status_message(
         ReviewDeliveryKind::Finished => "finished",
         ReviewDeliveryKind::Blocked => "blocked",
         ReviewDeliveryKind::IdleWithoutReport => "idle without report",
+        ReviewDeliveryKind::ExitedWithPartialReport => "exited with partial report",
         ReviewDeliveryKind::ExitedWithoutReport => "exited without report",
         ReviewDeliveryKind::ClosedWithPartialReport => "closed with partial report",
         ReviewDeliveryKind::ClosedWithoutReport => "closed without report",
@@ -1495,15 +1574,21 @@ mod tests {
         assert_eq!(id1, "review-501");
         assert_eq!(path1, dir.join("review-501.md"));
         assert_eq!(next_seq, 502);
-        assert!(!report_file_has_content(&path1));
+        assert_eq!(inspect_report_file(&path1), ReportFileState::Empty);
 
         // ASCII whitespace, Unicode whitespace (NBSP), and invalid UTF-8 are not finished reports.
         std::fs::write(&path1, "   \n\t  \r\n").unwrap();
-        assert!(!report_file_has_content(&path1));
+        assert_eq!(inspect_report_file(&path1), ReportFileState::Empty);
         std::fs::write(&path1, "\u{00a0}\n").unwrap();
-        assert!(!report_file_has_content(&path1));
+        assert_eq!(inspect_report_file(&path1), ReportFileState::Empty);
         std::fs::write(&path1, [0xffu8, 0xfe, 0x00]).unwrap();
-        assert!(!report_file_has_content(&path1));
+        assert_eq!(inspect_report_file(&path1), ReportFileState::Empty);
+
+        // Invalid UTF-8 in chunk 2 must be rejected consistently with invalid UTF-8 in chunk 1.
+        let mut invalid_chunk2 = vec![b'a'; REPORT_READ_CHUNK_BYTES];
+        invalid_chunk2.push(0xff);
+        std::fs::write(&path1, &invalid_chunk2).unwrap();
+        assert_eq!(inspect_report_file(&path1), ReportFileState::Empty);
 
         // Non-empty files must NEVER be deleted by remove_empty_placeholder even when inconclusive.
         remove_empty_placeholder(&path1);
@@ -1513,22 +1598,21 @@ mod tests {
         let mut padded = "\n".repeat(65 * 1024);
         padded.push_str("No findings.\n");
         std::fs::write(&path1, &padded).unwrap();
-        assert!(report_file_has_content(&path1));
+        assert_eq!(inspect_report_file(&path1), ReportFileState::HasText);
 
         // Multi-byte UTF-8 split right across an 8 KiB chunk boundary is handled cleanly.
         let mut split_utf8 = " ".repeat(REPORT_READ_CHUNK_BYTES - 1);
         split_utf8.push('🚀');
         std::fs::write(&path1, &split_utf8).unwrap();
-        assert!(report_file_has_content(&path1));
+        assert_eq!(inspect_report_file(&path1), ReportFileState::HasText);
 
-        // Whitespace exceeding MAX_REPORT_SCAN_BYTES with trailing content is treated as present.
-        let mut massive = " ".repeat(MAX_REPORT_SCAN_BYTES as usize + 64);
-        massive.push_str("No findings.\n");
-        std::fs::write(&path1, &massive).unwrap();
-        assert!(report_file_has_content(&path1));
+        // Whitespace exceeding MAX_REPORT_SCAN_BYTES with unread bytes is Inconclusive (NOT HasText).
+        let massive_spaces = " ".repeat(MAX_REPORT_SCAN_BYTES as usize + 1);
+        std::fs::write(&path1, &massive_spaces).unwrap();
+        assert_eq!(inspect_report_file(&path1), ReportFileState::Inconclusive);
 
         // Directory at report path must never count as content.
-        assert!(!report_file_has_content(&dir));
+        assert_eq!(inspect_report_file(&dir), ReportFileState::Empty);
 
         // FIFO at report path must NOT block on inspect.
         #[cfg(unix)]
@@ -1537,7 +1621,7 @@ mod tests {
             let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
             assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
             let started = std::time::Instant::now();
-            assert!(!report_file_has_content(&fifo));
+            assert_eq!(inspect_report_file(&fifo), ReportFileState::Empty);
             assert!(started.elapsed() < Duration::from_millis(100));
             remove_empty_placeholder(&fifo);
             assert!(fifo.exists(), "special file must not be unlinked");
@@ -1846,6 +1930,7 @@ mod tests {
             parent_public_id,
             "should not send".into(),
             0,
+            None,
         );
         assert!(parent_rx.try_recv().is_err());
 
@@ -1864,6 +1949,7 @@ mod tests {
             message: "[review-7] finished (codex · uncommitted changes · pane w1:p2): /tmp/r7.md"
                 .into(),
             retries: 1,
+            close_reviewer_pane: None,
         });
         // Scheduling multiple retries for the same parent coalesces to a single timer.
         app.schedule_review_delivery_retry(parent_public_id.clone());
@@ -1892,30 +1978,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_close_closes_finished_reviewer_tab_and_respects_keep_open_and_safety_guards() {
+    async fn copilot_full_queue_on_focus_write_schedules_retry() {
+        let (mut app, _parent_pane, parent_public_id, parent_tid, mut parent_rx) =
+            test_app_with_parent_runtime();
+        {
+            let parent_terminal = app.state.terminals.get_mut(&parent_tid).unwrap();
+            parent_terminal.detected_agent = Some(Agent::GithubCopilot);
+            parent_terminal.state = AgentState::Idle;
+        }
+        // Replace runtime with a 1-slot channel and saturate it so focus write hits TrySendError::Full.
+        let (runtime, mut tiny_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                80, 24, 0, b"", 1,
+            );
+        runtime
+            .try_send_bytes(bytes::Bytes::from_static(b"fill"))
+            .unwrap();
+        app.terminal_runtimes.insert(parent_tid, runtime);
+        let _ = &mut parent_rx;
+
+        assert!(app.deliver_or_queue_review_notification(
+            "review-11".into(),
+            ReviewDeliveryKind::Finished,
+            parent_public_id.clone(),
+            "[review-11] finished (codex · uncommitted changes · pane w1:p2): /tmp/r11.md".into(),
+            0,
+            None,
+        ));
+        assert_eq!(app.deferred_review_deliveries.len(), 1);
+        assert_eq!(app.deferred_review_deliveries[0].retries, 1);
+        assert!(app.pending_review_retry_parents.contains(&parent_public_id));
+        let _ = tiny_rx.try_recv();
+    }
+
+    #[tokio::test]
+    async fn auto_close_waits_for_submission_ack_and_handles_inconclusive_and_early_draft_exit() {
         let dir = unique_temp_dir("auto-close");
         let mut next_seq = 1;
         let (id1, path1) = allocate_review_report(&dir, &mut next_seq).unwrap();
         let (id2, path2) = allocate_review_report(&dir, &mut next_seq).unwrap();
         let (id3, path3) = allocate_review_report(&dir, &mut next_seq).unwrap();
+        let (id4, path4) = allocate_review_report(&dir, &mut next_seq).unwrap();
+        let (id5, path5) = allocate_review_report(&dir, &mut next_seq).unwrap();
 
-        let (mut app, _parent_pane, parent_public_id, parent_tid, mut parent_rx) =
+        let (mut app, parent_pane, parent_public_id, parent_tid, mut parent_rx) =
             test_app_with_parent_runtime();
 
-        // Add 3 reviewer tabs alongside the parent tab (total 4 tabs in workspace 0).
         let tab1 = app.state.workspaces[0].test_add_tab(Some("Review · auto"));
         let tab2 = app.state.workspaces[0].test_add_tab(Some("Review · keep"));
-        let tab3 = app.state.workspaces[0].test_add_tab(Some("Review · orphan"));
+        let tab3 = app.state.workspaces[0].test_add_tab(Some("Review · deferred-release"));
+        let tab4 = app.state.workspaces[0].test_add_tab(Some("Review · inconclusive"));
+        let tab5 = app.state.workspaces[0].test_add_tab(Some("Review · early-draft-exit"));
         app.state.ensure_test_terminals();
 
         let r1 = app.state.workspaces[0].tabs[tab1].root_pane;
         let r2 = app.state.workspaces[0].tabs[tab2].root_pane;
         let r3 = app.state.workspaces[0].tabs[tab3].root_pane;
+        let r4 = app.state.workspaces[0].tabs[tab4].root_pane;
+        let r5 = app.state.workspaces[0].tabs[tab5].root_pane;
 
         for (pane, id, path, keep_open, label) in [
             (r1, id1, path1.clone(), false, "w1:p2"),
             (r2, id2, path2.clone(), true, "w1:p3"),
             (r3, id3, path3.clone(), false, "w1:p4"),
+            (r4, id4, path4.clone(), false, "w1:p5"),
+            (r5, id5, path5.clone(), false, "w1:p6"),
         ] {
             app.pending_review_reports.insert(
                 pane,
@@ -1935,17 +2062,8 @@ mod tests {
             );
         }
 
-        // 1. Blocked reviewer tab must stay open.
-        app.handle_review_pane_state_update(&make_update(
-            r1,
-            AgentState::Working,
-            AgentState::Blocked,
-            false,
-        ));
-        assert!(app.find_pane(r1).is_some());
-        let _ = recv_submitted(&mut parent_rx).await;
-
-        // 2. Finished reviewer with keep_open=false delivers notification AND auto-closes its tab.
+        // 1. Finished reviewer with keep_open=false stays open until parent PTY acks Enter,
+        //    then closes cleanly when CloseCompletedReviewerTab is handled.
         std::fs::write(&path1, "No findings.\n").unwrap();
         app.handle_review_pane_state_update(&make_update(
             r1,
@@ -1954,20 +2072,22 @@ mod tests {
             false,
         ));
         assert!(
-            app.find_pane(r1).is_none(),
-            "finished reviewer tab should auto-close"
+            app.find_pane(r1).is_some(),
+            "reviewer must remain open until parent PTY acknowledges submission"
         );
-        assert!(app.deferred_review_deliveries.is_empty());
         let msg = recv_submitted(&mut parent_rx).await;
         assert!(msg.contains("[review-1] finished"));
-        // Closing must not emit any stray closed alert.
+        let close_ev = tokio::time::timeout(Duration::from_secs(2), app.event_rx.recv())
+            .await
+            .expect("close event should arrive after PTY ack")
+            .expect("close event should be present");
+        app.handle_internal_event_with_pane_updates(close_ev);
         assert!(
-            tokio::time::timeout(Duration::from_millis(350), parent_rx.recv())
-                .await
-                .is_err()
+            app.find_pane(r1).is_none(),
+            "reviewer tab should close after submission ack"
         );
 
-        // 3. Finished reviewer with keep_open=true delivers notification and stays open.
+        // 2. Finished reviewer with keep_open=true delivers notification and stays open.
         std::fs::write(&path2, "No findings.\n").unwrap();
         app.handle_review_pane_state_update(&make_update(
             r2,
@@ -1975,19 +2095,38 @@ mod tests {
             AgentState::Idle,
             false,
         ));
-        assert!(
-            app.find_pane(r2).is_some(),
-            "keep_open reviewer tab must stay open"
-        );
         let msg2 = recv_submitted(&mut parent_rx).await;
         assert!(msg2.contains("[review-2] finished"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(350), app.event_rx.recv())
+                .await
+                .is_err()
+        );
+        assert!(app.find_pane(r2).is_some());
 
-        // 4. Finished reviewer whose parent exited to a plain shell stays open so report isn't lost.
-        app.state
-            .terminals
-            .get_mut(&parent_tid)
-            .unwrap()
-            .detected_agent = None;
+        // 3. Inconclusive (>1 MiB whitespace) file must NOT mark finished or close the reviewer.
+        std::fs::write(&path4, " ".repeat(MAX_REPORT_SCAN_BYTES as usize + 1)).unwrap();
+        app.handle_review_pane_state_update(&make_update(
+            r4,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        assert!(app.pending_review_reports.contains_key(&r4));
+        assert!(app.find_pane(r4).is_some());
+        let msg4 = recv_submitted(&mut parent_rx).await;
+        assert!(msg4.contains("[review-4] idle without report"));
+
+        // 4. Early undetected PaneDied with draft reports ExitedWithPartialReport (not Finished).
+        std::fs::write(&path5, "# Draft\n").unwrap();
+        app.handle_review_pane_process_exit(r5);
+        let msg5 = recv_submitted(&mut parent_rx).await;
+        assert!(msg5.contains("[review-5] exited with partial report"));
+        assert!(msg5.contains(&path5.display().to_string()));
+
+        // 5. If parent is Working when r3 finishes and then parent is released before delivery,
+        //    r3's tab must remain open so the report is not silently lost.
+        app.state.terminals.get_mut(&parent_tid).unwrap().state = AgentState::Working;
         std::fs::write(&path3, "No findings.\n").unwrap();
         app.handle_review_pane_state_update(&make_update(
             r3,
@@ -1995,11 +2134,19 @@ mod tests {
             AgentState::Idle,
             false,
         ));
+        assert!(app.find_pane(r3).is_some());
+        assert_eq!(app.deferred_review_deliveries.len(), 1);
+        app.handle_review_pane_state_update(&make_update(
+            parent_pane,
+            AgentState::Working,
+            AgentState::Idle,
+            true,
+        ));
+        assert!(app.deferred_review_deliveries.is_empty());
         assert!(
             app.find_pane(r3).is_some(),
-            "reviewer tab must stay open when parent could not receive notification"
+            "reviewer tab must stay open if parent released before delivery"
         );
-        assert!(parent_rx.try_recv().is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
