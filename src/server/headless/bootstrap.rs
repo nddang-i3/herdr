@@ -40,6 +40,8 @@ pub fn run_server() -> io::Result<()> {
     let event_hub = api::EventHub::default();
     let server_stop = crate::server::shutdown::ServerStop::default();
 
+    #[cfg(unix)]
+    let startup_guard = crate::server::handoff::startup_guard(&api::socket_path(), false)?;
     // Start the JSON API socket server.
     let _api_server = match api::start_server_with_stop_control(
         api_tx.clone(),
@@ -55,6 +57,8 @@ pub fn run_server() -> io::Result<()> {
         Err(err) => return Err(err),
     };
 
+    #[cfg(unix)]
+    drop(startup_guard);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -176,6 +180,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         app.restore_handoff_impl_deliveries(std::mem::take(
             &mut received.manifest.deferred_impl_deliveries,
         ));
+        let startup_guard = crate::server::handoff::startup_guard(&api::socket_path(), true)?;
         crate::server::handoff::report_restored(&mut received.stream)?;
         if std::env::var("HERDR_TEST_HANDOFF_IMPORT_FAIL").as_deref() == Ok("after_restored") {
             return Err(io::Error::other(
@@ -205,6 +210,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             .set(received.manifest.host_shutdown_intent);
         crate::server::handoff::report_ready(&mut received.stream)?;
         crate::server::handoff::wait_committed(&mut received.stream)?;
+        drop(startup_guard);
         server.app.assume_handoff_ownership();
         server.app.unpause_handoff_readers();
         server.pending_handoff_repaint_nudge = true;

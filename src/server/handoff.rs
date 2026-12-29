@@ -68,6 +68,43 @@ pub(crate) struct ReceivedHandoff {
     pub stream: UnixStream,
 }
 
+// During live replacement both public sockets briefly disappear. An SSH
+// reconnect can mistake that gap for a stopped server and start a new daemon.
+// Both handoff participants hold shared locks, so even an older source server
+// is protected by its new importer. A normal startup needs exclusive access.
+// Keep the file in place: unlinking it would let contenders lock another inode.
+pub(crate) fn startup_guard(api_socket: &Path, handoff: bool) -> io::Result<std::fs::File> {
+    use std::fs::{OpenOptions, TryLockError};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Some(dir) = api_socket.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut path = api_socket.as_os_str().to_owned();
+    path.push(".startup-lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let result = if handoff {
+        file.try_lock_shared()
+    } else {
+        file.try_lock()
+    };
+    result.map_err(|err| match err {
+        TryLockError::WouldBlock => io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "server startup or live handoff in progress",
+        ),
+        TryLockError::Error(err) => err,
+    })?;
+    Ok(file)
+}
+
 #[cfg(unix)]
 pub(crate) fn handoff_socket_path() -> PathBuf {
     crate::session::data_dir().join(format!("herdr-handoff-{}.sock", std::process::id()))
@@ -555,6 +592,31 @@ pub(crate) fn log_import_result(panes: usize) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_cannot_claim_sockets_during_handoff_or_rollback() {
+        let root = std::env::temp_dir().join(format!("herdr-startup-{}", std::process::id()));
+        let socket = root.join("herdr.sock");
+        let outgoing = startup_guard(&socket, true).unwrap();
+        let incoming = startup_guard(&socket, true).unwrap();
+        assert_eq!(
+            startup_guard(&socket, false).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        // A different session remains independent.
+        drop(startup_guard(&root.join("other.sock"), false).unwrap());
+        drop(incoming);
+        assert!(startup_guard(&socket, false).is_err());
+        drop(outgoing);
+        // Upgrading from a pre-lock build: the importer alone closes the gap.
+        let importer = startup_guard(&socket, true).unwrap();
+        assert!(startup_guard(&socket, false).is_err());
+        drop(importer);
+        let normal = startup_guard(&socket, false).unwrap();
+        assert!(startup_guard(&socket, true).is_err());
+        drop(normal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn empty_snapshot() -> crate::persist::SessionSnapshot {
         crate::persist::SessionSnapshot {
