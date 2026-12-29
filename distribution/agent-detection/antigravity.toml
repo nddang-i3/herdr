@@ -1,5 +1,5 @@
 id = "agy"
-version = "2026.12.29.1"
+version = "2026.12.29.2"
 min_engine_version = 1
 updated_at = "2026-12-29T00:00:00Z"
 aliases = ["antigravity", "antigravity-cli"]
@@ -99,3 +99,14 @@ priority = 90
 region = "bottom_non_empty_lines(3)"
 visible_working = true
 regex = ['(?ms)^\s*─{3,}[ \t]*\r?\n[^─]*·\s*[1-9]\d*\s+task(?:\(s\)|s)?\b[^─]*/tasks\b[^─]*\z']
+
+# Antigravity CLI 1.6.5 can leave its program status busy after returning
+# to an empty input. Require the whole prompt box, not just the footer.
+[[rules]]
+id = "empty_prompt"
+state = "idle"
+priority = 80
+region = "bottom_non_empty_lines(4)"
+visible_idle = true
+regex = ['\A[ \t]*─{3,}[ \t]*\r?\n[ \t]*>[ \t]*\r?\n[ \t]*─{3,}[ \t]*\r?\n[ \t]*\? for shortcuts\b[^\n]*\s*\z']
+not = [{ regex = ['\b[1-9]\d*\s+(?:subagent|task)s?\b'] }]

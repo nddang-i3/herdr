@@ -90,7 +90,10 @@ pub enum AppEvent {
         has_text: bool,
     },
     /// Recheck author readiness or retry a rejected submission.
-    RetryReviewDelivery { parent_pane_id: String },
+    RetryReviewDelivery {
+        parent_pane_id: String,
+        agy_revision: Option<u64>,
+    },
     /// Retry queued implementer notifications after a full parent input queue.
     RetryImplDelivery { parent_pane_id: String },
     /// Background Git worktree creation for `agent.handoff_implement` finished.
