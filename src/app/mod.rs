@@ -447,14 +447,14 @@ impl App {
         let session_writer = Arc::new(std::sync::Mutex::new(crate::persist::SessionWriter::new(
             policy.restore_session && snapshot.is_none(),
         )));
-        let (workspaces, active, selected) = if let Some(snap) = snapshot {
+        let (workspaces, active, selected) = if let Some(snap) = snapshot.as_ref() {
             let history = config
                 .experimental
                 .pane_history
                 .then(crate::persist::load_history)
                 .flatten();
             let (ws, terminals, terminal_runtimes) = crate::persist::restore(
-                &snap,
+                snap,
                 history.as_ref(),
                 24,
                 80,
@@ -723,6 +723,9 @@ impl App {
             client_shell_keybindings_profile,
             endpoint_commands,
         };
+        if let Some(snapshot) = snapshot {
+            app.restore_implementations(snapshot.implementations);
+        }
         app.configure_tab_bar_status(&config.ui.tab_bar_right, &config.ui.tab_bar_right_separator);
         app.configure_window_title(&config.ui.window_title);
         app.refresh_restored_workspace_git_metadata();

@@ -68,7 +68,20 @@ pub(crate) struct PendingImplementation {
     pub(crate) last_notified_report_hash: Option<[u8; 32]>,
 }
 
-#[cfg(unix)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ImplementationSnapshot {
+    #[serde(default)]
+    active: Vec<HandoffImplementationState>,
+    #[serde(default)]
+    deliveries: Vec<PendingImplDelivery>,
+}
+
+impl ImplementationSnapshot {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.active.is_empty() && self.deliveries.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct HandoffImplementationState {
     pub pane_raw_id: u32,
@@ -563,7 +576,47 @@ impl App {
         let _ = respond_to.send(response);
     }
 
-    #[cfg(unix)]
+    pub(crate) fn capture_implementations(&self) -> ImplementationSnapshot {
+        // Public IDs can change when a pane moves between workspaces.
+        let canonical = |id: &str| {
+            self.parse_pane_id(id)
+                .and_then(|(ws, pane)| self.public_pane_id(ws, pane))
+        };
+        let mut active = self.capture_handoff_implementations();
+        for entry in &mut active {
+            entry.parent_pane_id = entry.parent_pane_id.as_deref().and_then(canonical);
+        }
+        active.sort_by_key(|entry| entry.pane_raw_id);
+        let deliveries = self
+            .deferred_impl_deliveries
+            .iter()
+            .filter_map(|delivery| {
+                Some(PendingImplDelivery {
+                    parent_pane_id: canonical(&delivery.parent_pane_id)?,
+                    ..delivery.clone()
+                })
+            })
+            .collect();
+        ImplementationSnapshot { active, deliveries }
+    }
+
+    pub(crate) fn restore_implementations(&mut self, snapshot: ImplementationSnapshot) {
+        // Fresh servers reuse raw numbers. Only the saved workspace-qualified
+        // public IDs can safely identify the child and its parent here.
+        for mut saved in snapshot.active {
+            let Some((ws_idx, pane)) = self.parse_current_public_pane_id(&saved.impl_pane_id)
+            else {
+                continue;
+            };
+            saved.parent_pane_id = saved.parent_pane_id.filter(|id| {
+                self.parse_current_public_pane_id(id)
+                    .is_some_and(|(_, parent)| parent != pane)
+            });
+            self.restore_implementation(saved, ws_idx, pane);
+        }
+        self.restore_handoff_impl_deliveries(snapshot.deliveries);
+    }
+
     pub(crate) fn capture_handoff_implementations(&self) -> Vec<HandoffImplementationState> {
         self.pending_implementations
             .iter()
@@ -571,7 +624,10 @@ impl App {
                 pane_raw_id: pane_id.raw(),
                 impl_id: entry.impl_id.clone(),
                 parent_pane_id: entry.parent_pane_id.clone(),
-                impl_pane_id: entry.impl_pane_id.clone(),
+                impl_pane_id: self
+                    .find_pane(*pane_id)
+                    .and_then(|(ws, _)| self.public_pane_id(ws, *pane_id))
+                    .unwrap_or_else(|| entry.impl_pane_id.clone()),
                 harness_label: entry.harness_label.clone(),
                 requested_model: entry.requested_model.clone(),
                 requested_effort: entry.requested_effort.clone(),
@@ -621,70 +677,79 @@ impl App {
             let Some((ws_idx, _)) = self.find_pane(pane_id) else {
                 continue;
             };
-            let impl_pane_id = self
-                .public_pane_id(ws_idx, pane_id)
-                .unwrap_or(saved.impl_pane_id);
-            let worktree_str = saved.worktree_path.to_string_lossy().into_owned();
-            let plan_str = saved.plan_path.to_string_lossy().into_owned();
-            let question_str = saved.question_path.to_string_lossy().into_owned();
-            let report_str = saved.report_path.to_string_lossy().into_owned();
-
-            if let Some(tid) = self
-                .state
-                .workspaces
-                .get(ws_idx)
-                .and_then(|ws| ws.terminal_id(pane_id))
-                .cloned()
-            {
-                if let Some(terminal) = self.state.terminals.get_mut(&tid) {
-                    patch_implementer_tokens(
-                        terminal,
-                        &saved.impl_id,
-                        saved.parent_pane_id.as_deref(),
-                        &saved.mode,
-                        &worktree_str,
-                        &saved.branch,
-                        &plan_str,
-                        &question_str,
-                        &report_str,
-                        saved.requested_model.as_deref(),
-                        saved.requested_effort.as_deref(),
-                    );
-                }
-            }
-
-            if let Some(seq) = saved
-                .impl_id
-                .strip_prefix("impl-")
-                .and_then(|digits| digits.parse::<u64>().ok())
-            {
-                self.next_impl_seq = self.next_impl_seq.max(seq.saturating_add(1));
-            }
-
-            self.pending_implementations.insert(
-                pane_id,
-                PendingImplementation {
-                    impl_id: saved.impl_id,
-                    parent_pane_id: saved.parent_pane_id,
-                    impl_pane_id,
-                    harness_label: saved.harness_label,
-                    requested_model: saved.requested_model,
-                    requested_effort: saved.requested_effort,
-                    mode: saved.mode,
-                    worktree_path: saved.worktree_path,
-                    branch: saved.branch,
-                    plan_path: saved.plan_path,
-                    question_path: saved.question_path,
-                    report_path: saved.report_path,
-                    reply_round: saved.reply_round,
-                    notified_finished: saved.notified_finished,
-                    notified_blocked: saved.notified_blocked,
-                    notified_idle_without_update: saved.notified_idle_without_update,
-                    last_notified_question_hash: saved.last_notified_question_hash,
-                    last_notified_report_hash: saved.last_notified_report_hash,
-                },
-            );
+            self.restore_implementation(saved, ws_idx, pane_id);
         }
+    }
+
+    fn restore_implementation(
+        &mut self,
+        saved: HandoffImplementationState,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+    ) {
+        let impl_pane_id = self
+            .public_pane_id(ws_idx, pane_id)
+            .unwrap_or(saved.impl_pane_id);
+        let worktree_str = saved.worktree_path.to_string_lossy().into_owned();
+        let plan_str = saved.plan_path.to_string_lossy().into_owned();
+        let question_str = saved.question_path.to_string_lossy().into_owned();
+        let report_str = saved.report_path.to_string_lossy().into_owned();
+
+        if let Some(tid) = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|ws| ws.terminal_id(pane_id))
+            .cloned()
+        {
+            if let Some(terminal) = self.state.terminals.get_mut(&tid) {
+                patch_implementer_tokens(
+                    terminal,
+                    &saved.impl_id,
+                    saved.parent_pane_id.as_deref(),
+                    &saved.mode,
+                    &worktree_str,
+                    &saved.branch,
+                    &plan_str,
+                    &question_str,
+                    &report_str,
+                    saved.requested_model.as_deref(),
+                    saved.requested_effort.as_deref(),
+                );
+            }
+        }
+
+        if let Some(seq) = saved
+            .impl_id
+            .strip_prefix("impl-")
+            .and_then(|digits| digits.parse::<u64>().ok())
+        {
+            self.next_impl_seq = self.next_impl_seq.max(seq.saturating_add(1));
+        }
+
+        self.pending_implementations.insert(
+            pane_id,
+            PendingImplementation {
+                impl_id: saved.impl_id,
+                parent_pane_id: saved.parent_pane_id,
+                impl_pane_id,
+                harness_label: saved.harness_label,
+                requested_model: saved.requested_model,
+                requested_effort: saved.requested_effort,
+                mode: saved.mode,
+                worktree_path: saved.worktree_path,
+                branch: saved.branch,
+                plan_path: saved.plan_path,
+                question_path: saved.question_path,
+                report_path: saved.report_path,
+                reply_round: saved.reply_round,
+                notified_finished: saved.notified_finished,
+                notified_blocked: saved.notified_blocked,
+                notified_idle_without_update: saved.notified_idle_without_update,
+                last_notified_question_hash: saved.last_notified_question_hash,
+                last_notified_report_hash: saved.last_notified_report_hash,
+            },
+        );
     }
 
     #[cfg(unix)]
@@ -692,7 +757,6 @@ impl App {
         self.deferred_impl_deliveries.clone()
     }
 
-    #[cfg(unix)]
     pub(crate) fn restore_handoff_impl_deliveries(&mut self, deliveries: Vec<PendingImplDelivery>) {
         for mut item in deliveries {
             if self.parse_pane_id(&item.parent_pane_id).is_some() {
@@ -820,6 +884,7 @@ impl App {
         }
 
         if let Some(entry) = self.pending_implementations.get_mut(&pane_id) {
+            self.state.mark_session_dirty();
             entry.reply_round = entry.reply_round.saturating_add(1);
             let round = entry.reply_round;
             if let Err(err) = archive_and_clear_slot(&entry.question_path, round) {
@@ -977,6 +1042,7 @@ impl App {
         // trust prompt) and keep running. `PaneDied` reports a real exit.
         let agent_exited = update.agent_released && !update.program_status_cleared;
         if let Some(pending) = self.pending_implementations.get(&update.pane_id) {
+            self.state.mark_session_dirty();
             let impl_id = pending.impl_id.clone();
             let notified_finished = pending.notified_finished;
             let notified_blocked = pending.notified_blocked;
@@ -1339,6 +1405,7 @@ impl App {
                 .retain(|item| item.impl_id != impl_id || item.kind.is_terminal());
         }
         tracing::info!(%impl_id, %parent_pane_id, ?kind, "queued implementer notification");
+        self.state.mark_session_dirty();
         self.deferred_impl_deliveries.push(PendingImplDelivery {
             impl_id,
             kind,
@@ -1372,6 +1439,7 @@ impl App {
             return;
         }
         let drop_matching = |app: &mut Self| {
+            app.state.mark_session_dirty();
             let live = std::mem::take(&mut app.deferred_impl_deliveries);
             app.deferred_impl_deliveries = live
                 .into_iter()
@@ -1399,6 +1467,12 @@ impl App {
             drop_matching(self);
             return;
         };
+        // Cold restore labels the parent before spawning its PTY. A retry
+        // during that interval must not discard the saved completion.
+        if terminal.pending_agent_resume_plan.is_some() {
+            self.schedule_impl_delivery_retry(current_public_id, IMPL_DELIVERY_RETRY_DELAY, None);
+            return;
+        }
         let Some(expected_agent) = terminal.effective_known_agent() else {
             if terminal.managed_agent_launch_pending()
                 || matches!(terminal.state, AgentState::Working | AgentState::Blocked)
@@ -1463,12 +1537,14 @@ impl App {
             .map(|item| item.message.as_str())
             .collect::<Vec<_>>()
             .join(" ; ");
-        match super::agents::queue_agent_prompt_submission(
+        let result = super::agents::queue_agent_prompt_submission(
             runtime,
             Some(expected_agent),
             &combined,
             None,
-        ) {
+        );
+        self.state.mark_session_dirty();
+        match result {
             Ok(_) => {
                 for item in ready {
                     tracing::info!(impl_id = %item.impl_id, parent_pane_id = %current_public_id,
@@ -3150,12 +3226,26 @@ mod tests {
             },
             ImplMode::Direct,
         ] {
-            exercise_impl_restore(mode).await;
+            exercise_impl_restore(mode, false).await;
         }
     }
 
     #[cfg(unix)]
-    async fn exercise_impl_restore(mode: ImplMode) {
+    #[tokio::test]
+    async fn restart_restores_callbacks_and_tokens_by_public_pane_id() {
+        for mode in [
+            ImplMode::Git,
+            ImplMode::Bet {
+                name: "test-bet".into(),
+            },
+            ImplMode::Direct,
+        ] {
+            exercise_impl_restore(mode, true).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn exercise_impl_restore(mode: ImplMode, cold: bool) {
         let dir = unique_temp_dir("live-handoff");
         let mut next_seq = 5;
         let files = allocate_impl_files(&dir, &mut next_seq, "# Plan").unwrap();
@@ -3193,18 +3283,39 @@ mod tests {
 
         // Restore into a new App with the preserved workspace ID (as restore_handoff does)
         // and a remapped pane ID via pane_id_aliases.
-        let (mut new_app, _new_parent, _new_parent_pub, _new_parent_tid, mut new_parent_rx) =
+        let (mut new_app, new_parent, _new_parent_pub, _new_parent_tid, mut new_parent_rx) =
             test_app_with_parent_runtime();
         new_app.state.workspaces[0].id = old_app.state.workspaces[0].id.clone();
         let new_tab = new_app.state.workspaces[0].test_add_tab(Some("Impl · feat/demo"));
         new_app.state.ensure_test_terminals();
         let new_pane = new_app.state.workspaces[0].tabs[new_tab].root_pane;
-        new_app
-            .state
-            .pane_id_aliases
-            .insert(decoded[0].pane_raw_id, new_pane);
-
-        new_app.restore_handoff_implementations(decoded);
+        if cold {
+            let mut snapshot = crate::persist::capture(
+                &old_app.state.workspaces,
+                &old_app.state.terminals,
+                &old_app.terminal_runtimes,
+                Some(0),
+                0,
+            );
+            snapshot.implementations = old_app.capture_implementations();
+            // Even a raw ID collision must not attach the child to the parent.
+            snapshot.implementations.active[0].pane_raw_id = new_parent.raw();
+            let mut missing = snapshot.implementations.active[0].clone();
+            missing.impl_pane_id = "wUnknown:p1".into();
+            missing.impl_id = "impl-99".into();
+            snapshot.implementations.active.push(missing);
+            let json = serde_json::to_string(&snapshot).unwrap();
+            let restored = crate::persist::parse_snapshot(&json).unwrap();
+            new_app.restore_implementations(restored.implementations);
+            assert_eq!(new_app.pending_implementations.len(), 1);
+            assert_eq!(new_app.next_impl_seq, 6);
+        } else {
+            new_app
+                .state
+                .pane_id_aliases
+                .insert(decoded[0].pane_raw_id, new_pane);
+            new_app.restore_handoff_implementations(decoded);
+        }
         assert!(new_app.pending_implementations.contains_key(&new_pane));
         assert!(new_app.next_impl_seq >= 6);
 
@@ -3476,6 +3587,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn deferred_deliveries_survive_live_server_handoff() {
+        exercise_queued_restore(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn queued_completion_waits_for_parent_resume_after_restart() {
+        exercise_queued_restore(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn exercise_queued_restore(cold: bool) {
         let dir = unique_temp_dir("handoff-queued");
         let mut next_seq = 1;
         let files = allocate_impl_files(&dir, &mut next_seq, "# Plan").unwrap();
@@ -3530,8 +3652,28 @@ mod tests {
             .pane_id_aliases
             .insert(captured_impls[0].pane_raw_id, new_pane);
 
-        new_app.restore_handoff_implementations(captured_impls);
-        new_app.restore_handoff_impl_deliveries(decoded_deliveries);
+        if cold {
+            let json = serde_json::to_string(&old_app.capture_implementations()).unwrap();
+            new_app.restore_implementations(serde_json::from_str(&json).unwrap());
+            let terminal = new_app.state.terminals.get_mut(&new_parent_tid).unwrap();
+            terminal.state = AgentState::Idle;
+            terminal.pending_agent_resume_plan = Some(crate::agent_resume::AgentResumePlan {
+                agent: "codex".into(),
+                argv: vec!["codex".into(), "resume".into()],
+                dedupe_key: "parent".into(),
+            });
+            new_app.flush_deferred_impl_deliveries_for_pane(0, new_parent, None);
+            assert!(new_parent_rx.try_recv().is_err());
+            new_app
+                .state
+                .terminals
+                .get_mut(&new_parent_tid)
+                .unwrap()
+                .pending_agent_resume_plan = None;
+        } else {
+            new_app.restore_handoff_implementations(captured_impls);
+            new_app.restore_handoff_impl_deliveries(decoded_deliveries);
+        }
         assert_eq!(new_app.deferred_impl_deliveries.len(), 1);
 
         // Parent becomes Idle after handoff -> queued finished callback is delivered!

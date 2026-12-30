@@ -12,6 +12,12 @@ pub(super) const REMOTE_BRIDGE_CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
 use super::{ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess, Signal};
 
 mod clipboard;
+mod scopes;
+pub(crate) use scopes::prepare_server_process;
+
+pub(super) fn apply_pane_runtime_marker_platform(command: &mut portable_pty::CommandBuilder) {
+    scopes::scope_pane(command);
+}
 
 pub(crate) use super::unix_common::{
     configure_status_command, create_remote_private_dir, create_remote_ssh_config_dir,
