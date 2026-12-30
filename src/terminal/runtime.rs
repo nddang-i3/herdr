@@ -502,6 +502,14 @@ impl TerminalRuntime {
         self.0.try_send_bytes(bytes)
     }
 
+    pub(crate) fn has_unsubmitted_input(&self) -> bool {
+        self.0.has_unsubmitted_input()
+    }
+
+    pub(crate) fn input_pending_redraw(&self) -> bool {
+        self.0.input_pending_redraw()
+    }
+
     pub(crate) fn validate_input_submission(&self, bytes: &[u8]) -> std::io::Result<()> {
         self.0.validate_input_submission(bytes)
     }

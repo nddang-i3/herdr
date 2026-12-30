@@ -914,6 +914,9 @@ impl App {
                         return None;
                     }
                 }
+                if !super::handoff_prompt::ready(runtime, expected) {
+                    return None;
+                }
                 let (live, pid) = parent_process(terminal, runtime)?;
                 (live == expected).then_some((runtime, live, pid))
             });
@@ -1509,7 +1512,11 @@ mod tests {
         }
         let (runtime, parent_rx) =
             crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
-                80, 24, 0, b"", 16,
+                80,
+                24,
+                0,
+                "─────\r\n> \r\n─────".as_bytes(),
+                16,
             );
         app.terminal_runtimes.insert(parent_tid.clone(), runtime);
         (app, parent_pane, parent_public_id, parent_tid, parent_rx)
@@ -2376,7 +2383,7 @@ mod tests {
                 80, 24, 0, b"", 1,
             );
         runtime
-            .try_send_bytes(bytes::Bytes::from_static(b"fill"))
+            .try_send_bytes(bytes::Bytes::from_static(b"\x1b[I"))
             .unwrap();
         app.terminal_runtimes.insert(parent_tid, runtime);
         let _ = &mut parent_rx;
@@ -2617,6 +2624,45 @@ mod tests {
             .unwrap()
             .unwrap();
         app.handle_internal_event_with_pane_updates(event);
+    }
+
+    #[tokio::test]
+    async fn review_callback_waits_for_parent_draft_before_submitting_and_closing() {
+        let (mut app, _, public, tid, mut rx) = test_app_with_parent_runtime();
+        let (reviewer, path) = callback_fixture(&mut app, &public);
+        app.terminal_runtimes
+            .get(&tid)
+            .unwrap()
+            .test_process_pty_bytes(
+                "\x1b[H\x1b[2J─────\r\n> unfinished\r\n─────\r\n? for shortcuts".as_bytes(),
+            );
+        std::fs::write(&path, "review complete").unwrap();
+        app.handle_review_pane_state_update(&make_update(
+            reviewer,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        assert_eq!(app.deferred_review_deliveries.len(), 1);
+        next_review_event(&mut app).await;
+        assert_eq!(app.deferred_review_deliveries[0].retries, 0);
+        assert!(rx.try_recv().is_err());
+        assert!(app.find_pane(reviewer).is_some());
+
+        // Clearing the draft does not change the parent's Idle state.
+        app.terminal_runtimes
+            .get(&tid)
+            .unwrap()
+            .test_process_pty_bytes(b"\x1b[2;3H\x1b[K");
+        next_review_event(&mut app).await;
+        assert!(recv_submitted(&mut rx)
+            .await
+            .starts_with("[review-12] finished"));
+        next_review_event(&mut app).await;
+        assert!(app.find_pane(reviewer).is_none());
+        assert!(app.deferred_review_deliveries.is_empty());
+        assert!(rx.try_recv().is_err());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[tokio::test]

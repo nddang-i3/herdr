@@ -697,6 +697,7 @@ impl App {
         for mut item in deliveries {
             if self.parse_pane_id(&item.parent_pane_id).is_some() {
                 item.retries = 0;
+                self.schedule_impl_delivery_retry(item.parent_pane_id.clone());
                 self.deferred_impl_deliveries.push(item);
             }
         }
@@ -964,7 +965,7 @@ impl App {
             resolved_effort.as_deref(),
             artifact_path,
         );
-        self.deliver_or_queue_impl_notification(pending.impl_id, kind, parent_pane_id, message, 0);
+        self.deliver_or_queue_impl_notification(pending.impl_id, kind, parent_pane_id, message);
     }
 
     pub(crate) fn handle_impl_pane_state_update(&mut self, update: &PaneStateUpdate) {
@@ -1004,7 +1005,6 @@ impl App {
                             kind,
                             parent_pane_id,
                             message,
-                            0,
                         );
                     }
                 }
@@ -1057,7 +1057,6 @@ impl App {
                             ImplDeliveryKind::NeedsDecision,
                             parent_pane_id,
                             message,
-                            0,
                         );
                     }
                 } else if let Some(hash) = fresh_report {
@@ -1090,7 +1089,6 @@ impl App {
                             ImplDeliveryKind::Finished,
                             parent_pane_id,
                             message,
-                            0,
                         );
                     }
                 } else if matches!(question_state, SlotFileState::Empty)
@@ -1130,7 +1128,6 @@ impl App {
                                 ImplDeliveryKind::IdleWithoutUpdate,
                                 parent_pane_id,
                                 message,
-                                0,
                             );
                         }
                     }
@@ -1167,7 +1164,6 @@ impl App {
                             ImplDeliveryKind::Blocked,
                             parent_pane_id,
                             message,
-                            0,
                         );
                     }
                 }
@@ -1227,13 +1223,7 @@ impl App {
                 pending.requested_effort.as_deref(),
                 artifact_path,
             );
-            self.deliver_or_queue_impl_notification(
-                pending.impl_id,
-                kind,
-                parent_pane_id,
-                message,
-                0,
-            );
+            self.deliver_or_queue_impl_notification(pending.impl_id, kind, parent_pane_id, message);
         }
 
         let live_deliveries = std::mem::take(&mut self.deferred_impl_deliveries);
@@ -1327,78 +1317,19 @@ impl App {
         kind: ImplDeliveryKind,
         parent_pane_id: String,
         message: String,
-        retries: u8,
-    ) -> bool {
+    ) {
         if kind.is_terminal() {
             self.deferred_impl_deliveries
                 .retain(|item| item.impl_id != impl_id || item.kind.is_terminal());
         }
-        let Some((ws_idx, pane_id)) = self.parse_pane_id(&parent_pane_id) else {
-            return false;
-        };
-        let Some(terminal_id) = self
-            .state
-            .workspaces
-            .get(ws_idx)
-            .and_then(|ws| ws.terminal_id(pane_id))
-            .cloned()
-        else {
-            return false;
-        };
-        let Some(terminal) = self.state.terminals.get(&terminal_id) else {
-            return false;
-        };
-        if matches!(terminal.state, AgentState::Blocked | AgentState::Working)
-            || terminal.managed_agent_launch_pending()
-        {
-            self.deferred_impl_deliveries.push(PendingImplDelivery {
-                impl_id,
-                kind,
-                parent_pane_id,
-                message,
-                retries,
-            });
-            return true;
-        }
-        let Some(expected_agent) = terminal.effective_known_agent() else {
-            return false;
-        };
-        let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
-            return false;
-        };
-        if !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
-            return false;
-        }
-        match super::agents::queue_agent_prompt_submission(
-            runtime,
-            Some(expected_agent),
-            &message,
-            None,
-        ) {
-            Ok(_) => true,
-            Err(super::agents::PromptSubmissionError::QueueFull(_))
-                if retries < MAX_DELIVERY_RETRIES =>
-            {
-                let retry_parent = parent_pane_id.clone();
-                self.deferred_impl_deliveries.push(PendingImplDelivery {
-                    impl_id,
-                    kind,
-                    parent_pane_id,
-                    message,
-                    retries: retries + 1,
-                });
-                self.schedule_impl_delivery_retry(retry_parent);
-                true
-            }
-            Err(err) => {
-                tracing::warn!(
-                    parent_pane_id = %parent_pane_id,
-                    err = %err.into_message(),
-                    "failed to deliver implementer handoff notification"
-                );
-                false
-            }
-        }
+        self.deferred_impl_deliveries.push(PendingImplDelivery {
+            impl_id,
+            kind,
+            parent_pane_id: parent_pane_id.clone(),
+            message,
+            retries: 0,
+        });
+        self.flush_deferred_impl_deliveries(&parent_pane_id);
     }
 
     pub(crate) fn flush_deferred_impl_deliveries(&mut self, parent_pane_id: &str) {
@@ -1459,6 +1390,14 @@ impl App {
             drop_matching(self);
             return;
         };
+        if !super::handoff_prompt::ready(runtime, expected_agent) {
+            // A draft can be cleared without any agent state transition.
+            // Waiting for it must not spend the queue-full retry budget.
+            if let Some(id) = self.public_pane_id(ws_idx, pane_id) {
+                self.schedule_impl_delivery_retry(id);
+            }
+            return;
+        }
         if !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
             return;
         }
@@ -2336,6 +2275,7 @@ mod tests {
             parent_terminal.state = AgentState::Idle;
         }
         let (runtime, rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        runtime.test_process_pty_bytes("› \x1b[2mAsk a question\x1b[0m".as_bytes());
         app.terminal_runtimes.insert(parent_tid.clone(), runtime);
         (app, parent_pane, parent_public_id, parent_tid, rx)
     }
@@ -3265,6 +3205,38 @@ mod tests {
         assert!(delivered.contains("[impl-5] finished"), "{delivered}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn implementer_callback_waits_for_parent_draft_on_first_attempt_and_retry() {
+        let (mut app, _, public, tid, mut rx) = test_app_with_parent_runtime();
+        let runtime = app.terminal_runtimes.get(&tid).unwrap();
+        runtime.test_process_pty_bytes("\x1b[H\x1b[2J› unfinished".as_bytes());
+        app.deliver_or_queue_impl_notification(
+            "impl-1".into(),
+            ImplDeliveryKind::Finished,
+            public.clone(),
+            "[impl-1] finished".into(),
+        );
+        assert_eq!(app.deferred_impl_deliveries.len(), 1);
+        for _ in 0..=MAX_DELIVERY_RETRIES {
+            app.flush_deferred_impl_deliveries(&public);
+            assert_eq!(app.deferred_impl_deliveries[0].retries, 0);
+            assert!(app.pending_impl_retry_parents.contains(&public));
+        }
+        assert!(rx.try_recv().is_err());
+        app.terminal_runtimes
+            .get(&tid)
+            .unwrap()
+            .test_process_pty_bytes(b"\x1b[1;3H\x1b[K\x1b[2mAsk a question\x1b[0m");
+        let event = tokio::time::timeout(Duration::from_secs(2), app.event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        app.handle_internal_event_with_pane_updates(event);
+        assert_eq!(recv_submitted(&mut rx).await, "[impl-1] finished");
+        assert!(app.deferred_impl_deliveries.is_empty());
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
