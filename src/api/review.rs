@@ -52,6 +52,9 @@ pub(super) fn check_availability(
     let program = agent_label(kind);
     let mut command = crate::noninteractive_process::command(program);
     command.args(["plugin", "list", "--json"]).current_dir(cwd);
+    if matches!(params.target, ReviewTarget::Bet { .. }) {
+        command.env("PWD", cwd);
+    }
     if kind == Agent::Codex {
         command.args(["--marketplace", "nstack"]);
     }

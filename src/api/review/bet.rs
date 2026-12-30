@@ -15,7 +15,9 @@ async fn probe(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<Strin
     let mut command = crate::noninteractive_process::command(program);
     command.args(args);
     if let Some(cwd) = cwd {
-        command.current_dir(cwd);
+        // p4 can start its P4CONFIG search at the server's inherited PWD
+        // even after current_dir changes the child's working directory.
+        command.current_dir(cwd).env("PWD", cwd);
     }
     let mut command = tokio::process::Command::from(command);
     command.kill_on_drop(true);
@@ -140,6 +142,18 @@ pub(super) async fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_probe_pwd_tracks_the_selected_project() {
+        // Read the child's environment directly. A shell may repair a stale PWD.
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .canonicalize()
+            .unwrap();
+        let pwd = probe("printenv", &["PWD"], Some(&project)).await.unwrap();
+        assert_eq!(Path::new(pwd.trim_end()), project);
+    }
 
     #[test]
     fn review_requires_an_existing_registered_project() {

@@ -162,17 +162,22 @@ impl App {
         let (rows, cols) = self.state.new_pane_size(crate::ui::NewPanePlacement::Alone);
         let appearance = self.pane_host_terminal_appearance();
         let report_path_str = report_path.to_string_lossy().into_owned();
+        let mut env = vec![
+            ("HERDR_AGENT_ROLE".into(), "reviewer".into()),
+            ("HERDR_REVIEW_ID".into(), review_id.clone()),
+            ("HERDR_REVIEW_MODE".into(), params.target.mode().into()),
+            ("HERDR_REVIEW_REPORT".into(), report_path_str.clone()),
+        ];
+        if matches!(params.target, ReviewTarget::Bet { .. }) {
+            // The reviewer's own p4 commands must resolve the same client as the probes.
+            crate::platform::set_default_plugin_pane_pwd(&mut env, &cwd);
+        }
         let result = self.state.workspaces[ws_idx].create_tab_argv_command(
             rows,
             cols,
             cwd,
             &argv,
-            vec![
-                ("HERDR_AGENT_ROLE".into(), "reviewer".into()),
-                ("HERDR_REVIEW_ID".into(), review_id.clone()),
-                ("HERDR_REVIEW_MODE".into(), params.target.mode().into()),
-                ("HERDR_REVIEW_REPORT".into(), report_path_str.clone()),
-            ],
+            env,
             self.state.pane_scrollback_limit_bytes,
             self.state.host_terminal_theme,
             appearance,
