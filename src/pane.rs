@@ -1562,6 +1562,13 @@ async fn run_terminal_compression_task(
     }
 }
 
+#[derive(Clone, Copy)]
+struct PendingInput {
+    sent: std::time::Instant,
+    before_echo: Option<u64>,
+    unsubmitted: bool,
+}
+
 /// PTY runtime for a pane. Owns the terminal, I/O channels, and background tasks.
 /// Dropping this aborts async tasks and closes the PTY. An already-running bounded
 /// compression step may finish before releasing its terminal reference.
@@ -1569,6 +1576,7 @@ pub struct PaneRuntime {
     pane_id: PaneId,
     terminal: Arc<PaneTerminal>,
     io: PaneRuntimeIo,
+    last_input: Cell<Option<PendingInput>>,
     current_size: Cell<(u16, u16, u32, u32)>,
     child_pid: Arc<AtomicU32>,
     reported_cwd: Arc<Mutex<Option<std::path::PathBuf>>>,
@@ -2746,6 +2754,7 @@ impl PaneRuntime {
             pane_id,
             terminal,
             io,
+            last_input: Cell::new(None),
             current_size: Cell::new((rows, cols, cell_width_px, cell_height_px)),
             child_pid,
             reported_cwd,
@@ -3388,6 +3397,7 @@ impl PaneRuntime {
             pane_id,
             terminal,
             io,
+            last_input: Cell::new(None),
             current_size: Cell::new((rows, cols, 0, 0)),
             child_pid,
             reported_cwd,
@@ -3809,7 +3819,36 @@ impl PaneRuntime {
     }
 
     pub fn try_send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
-        self.io.try_send_bytes(bytes)
+        // The agent may not have echoed a key or paste yet. Remember only
+        // timing and revision, never the contents of the user's draft.
+        if bytes.is_empty()
+            || matches!(&bytes[..], b"\x1b[I" | b"\x1b[O")
+            || bytes.starts_with(b"\x1b[<")
+        {
+            return self.io.try_send_bytes(bytes);
+        }
+        let inserts_text =
+            (bytes[0] >= b' ' && bytes[0] != 0x7f) || bytes.starts_with(b"\x1b[200~");
+        let submitted = bytes.ends_with(b"\r") || bytes == b"\x1b[13u"[..];
+        let input = PendingInput {
+            sent: std::time::Instant::now(),
+            before_echo: inserts_text.then(|| self.content_seq()),
+            unsubmitted: !submitted && (inserts_text || self.has_unsubmitted_input()),
+        };
+        self.io.try_send_bytes(bytes)?;
+        self.last_input.set(Some(input));
+        Ok(())
+    }
+
+    pub(crate) fn input_pending_redraw(&self) -> bool {
+        self.last_input.get().is_some_and(|input| {
+            input.sent.elapsed() < std::time::Duration::from_millis(500)
+                || input.before_echo == Some(self.content_seq())
+        })
+    }
+
+    pub(crate) fn has_unsubmitted_input(&self) -> bool {
+        self.last_input.get().is_some_and(|input| input.unsubmitted)
     }
 
     /// Preflight a complete API command without changing input queue semantics.
@@ -4208,6 +4247,7 @@ impl PaneRuntime {
                     sender: tx,
                     resize_tx,
                 },
+                last_input: Cell::new(None),
                 current_size: Cell::new((rows, cols, 0, 0)),
                 child_pid: Arc::new(AtomicU32::new(0)),
                 reported_cwd: Arc::new(Mutex::new(None)),
@@ -5565,6 +5605,7 @@ mod tests {
                 sender: tx,
                 resize_tx,
             },
+            last_input: Cell::new(None),
             current_size: Cell::new((80, 24, 0, 0)),
             child_pid: Arc::new(AtomicU32::new(0)),
             reported_cwd: Arc::new(Mutex::new(None)),
@@ -5606,6 +5647,7 @@ mod tests {
                 sender: tx,
                 resize_tx,
             },
+            last_input: Cell::new(None),
             current_size: Cell::new((80, 24, 0, 0)),
             child_pid: Arc::new(AtomicU32::new(0)),
             reported_cwd: Arc::new(Mutex::new(None)),
