@@ -57,6 +57,10 @@ impl ClientShellState {
                     outcome.repaint = true;
                     return;
                 }
+                if action == crate::input::KeybindAction::Usage {
+                    self.open_usage(outcome);
+                    return;
+                }
                 if action == crate::input::KeybindAction::Settings {
                     self.open_settings_overlay();
                     outcome.repaint = true;

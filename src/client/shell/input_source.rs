@@ -10,6 +10,7 @@ impl ClientShellState {
                     | ClientShellOverlay::Navigator(_)
                     | ClientShellOverlay::WorktreeRemove(_)
                     | ClientShellOverlay::ContextMenu(_)
+                    | ClientShellOverlay::Usage
                     | ClientShellOverlay::GlobalMenu(_)
             );
         }

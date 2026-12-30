@@ -145,6 +145,7 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 
 # Prefix-mode actions
 # help = "prefix+?"
+# usage = "alt+u"
 # settings = "prefix+s"
 # detach = "prefix+q"
 # reload_config = "prefix+shift+r"

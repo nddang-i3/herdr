@@ -965,3 +965,53 @@ fn resize_mode_reuses_endpoint_resize_and_stays_active_until_done() {
     assert!(state.handle_input_bytes(b"\r").actions.is_empty());
     assert_eq!(state.mode, ClientShellMode::Terminal);
 }
+
+#[test]
+fn usage_shortcut_and_launcher_keep_navigation_local() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+    state.set_endpoint_catalog(&[SavedSshEndpoint::new("Other", "other", "default").unwrap()]);
+    state.compose(106, 20).unwrap();
+    let launcher = state.hits.usage_launcher;
+    assert!(!launcher.is_empty());
+    let toggle = || RawInputEvent::Key(TerminalKey::new(KeyCode::Char('u'), KeyModifiers::ALT));
+    assert!(state.handle_raw_events(vec![toggle()]).actions.is_empty());
+    assert!(matches!(state.overlay, Some(ClientShellOverlay::Usage)));
+    state.compose(106, 20).unwrap();
+    assert_eq!(state.hits.usage.tabs.len(), 2);
+    for code in [
+        KeyCode::Right,
+        KeyCode::Left,
+        KeyCode::Enter,
+        KeyCode::PageDown,
+        KeyCode::End,
+    ] {
+        let input = state.handle_raw_events(vec![RawInputEvent::Key(TerminalKey::new(
+            code,
+            KeyModifiers::empty(),
+        ))]);
+        assert!(input.actions.is_empty() && input.requests.is_empty());
+        assert_eq!(state.active_endpoint_id, ClientEndpointId::Local);
+        assert!(matches!(state.overlay, Some(ClientShellOverlay::Usage)));
+    }
+    state.handle_raw_events(vec![toggle()]);
+    assert!(state.overlay.is_none());
+    state.compose(106, 20).unwrap();
+    state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: launcher.x,
+        row: launcher.y,
+        modifiers: KeyModifiers::empty(),
+    })]);
+    assert!(matches!(state.overlay, Some(ClientShellOverlay::Usage)));
+    for (width, height) in [(55, 11), (60, 15), (79, 40), (36, 10)] {
+        state.compose(width, height).unwrap();
+        assert!(!state.hits.usage.area.is_empty());
+    }
+    state.handle_raw_events(vec![RawInputEvent::Key(TerminalKey::new(
+        KeyCode::Esc,
+        KeyModifiers::empty(),
+    ))]);
+    assert!(state.overlay.is_none());
+}

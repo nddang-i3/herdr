@@ -264,6 +264,7 @@ pub(super) fn render_expanded(
             .add_modifier(Modifier::BOLD),
     );
 
+    super::usage::launcher(buffer, workspace_area, config, hits);
     let empty_collapsed_groups = HashSet::new();
 
     enum Row {
