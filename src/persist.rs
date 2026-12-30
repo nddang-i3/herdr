@@ -20,3 +20,6 @@ pub use self::snapshot::{
     SessionSnapshot, TabSnapshot, WorkspaceSnapshot,
 };
 pub(crate) use self::writer::SessionWriter;
+
+#[cfg(test)]
+pub(crate) use self::snapshot::parse_snapshot;

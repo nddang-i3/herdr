@@ -1,3 +1,4 @@
+use crate::app::api::implement::ImplementationSnapshot;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -26,6 +27,8 @@ pub struct SessionSnapshot {
     pub sidebar_section_split: Option<f32>,
     #[serde(default)]
     pub collapsed_space_keys: std::collections::HashSet<String>,
+    #[serde(default, skip_serializing_if = "ImplementationSnapshot::is_empty")]
+    pub(crate) implementations: ImplementationSnapshot,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -195,6 +198,8 @@ struct RawSessionSnapshot {
     sidebar_section_split: Option<f32>,
     #[serde(default)]
     collapsed_space_keys: std::collections::HashSet<String>,
+    #[serde(default)]
+    implementations: ImplementationSnapshot,
 }
 
 fn migrate_snapshot(raw: RawSessionSnapshot) -> Result<SessionSnapshot, String> {
@@ -210,6 +215,7 @@ fn migrate_snapshot(raw: RawSessionSnapshot) -> Result<SessionSnapshot, String> 
         sidebar_width: raw.sidebar_width,
         sidebar_section_split: raw.sidebar_section_split,
         collapsed_space_keys: raw.collapsed_space_keys,
+        implementations: raw.implementations,
     })
 }
 
@@ -281,6 +287,7 @@ pub fn capture(
         sidebar_width: None,
         sidebar_section_split: None,
         collapsed_space_keys: std::collections::HashSet::new(),
+        implementations: Default::default(),
     }
 }
 
@@ -481,7 +488,7 @@ pub(super) fn capture_node(node: &Node) -> LayoutSnapshot {
     }
 }
 
-pub(super) fn parse_snapshot(content: &str) -> Result<SessionSnapshot, String> {
+pub(crate) fn parse_snapshot(content: &str) -> Result<SessionSnapshot, String> {
     let raw = serde_json::from_str::<RawSessionSnapshot>(content).map_err(|e| e.to_string())?;
     if raw.version > SNAPSHOT_VERSION {
         return Err(format!(
@@ -663,6 +670,7 @@ mod tests {
             sidebar_width: Some(26),
             sidebar_section_split: Some(0.5),
             collapsed_space_keys: std::collections::HashSet::new(),
+            implementations: Default::default(),
         };
         let json = serde_json::to_string(&snap).unwrap();
         let restored = parse_snapshot(&json).unwrap();
@@ -752,6 +760,7 @@ mod tests {
             sidebar_width: Some(26),
             sidebar_section_split: Some(0.5),
             collapsed_space_keys: std::collections::HashSet::new(),
+            implementations: Default::default(),
             version: SNAPSHOT_VERSION,
         };
 
@@ -1453,6 +1462,7 @@ mod tests {
             sidebar_width: Some(26),
             sidebar_section_split: Some(0.5),
             collapsed_space_keys: std::collections::HashSet::new(),
+            implementations: Default::default(),
         };
 
         let json = serde_json::to_string(&snap).unwrap();
