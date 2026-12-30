@@ -96,7 +96,7 @@ pub enum AppEvent {
     },
     /// Retry queued implementer notifications after a full parent input queue.
     RetryImplDelivery { parent_pane_id: String },
-    /// Background Git worktree creation for `agent.handoff_implement` finished.
+    /// Background Git or BET worktree creation for an implementer finished.
     ImplWorktreeReady(Box<crate::app::api::implement::ImplWorktreeReadyEvent>),
     /// Auto-close a completed reviewer tab after the parent PTY acknowledges notification delivery.
     CloseCompletedReviewerTab { pane_id: PaneId },

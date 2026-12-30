@@ -364,6 +364,18 @@ herdr agent explain <target> [--json|--verbose]
 herdr agent explain --file PATH --agent LABEL [--json|--verbose]
 ```
 
+Use `agent handoff-implement` from a parent pane to launch a background agent with the nstack `implement` skill. Choose `codex`, `claude`, or `agy` and provide a Markdown brief. Each launch below is independent.
+
+```bash
+herdr agent handoff-implement launch codex --plan git.md
+herdr agent handoff-implement launch claude --mode bet --plan bet.md
+herdr agent handoff-implement launch agy --mode direct --cwd "$HOME" --plan worker.md
+herdr agent handoff-implement reply impl-1 'Use option A'
+herdr agent handoff-implement close impl-1
+```
+
+Git is the default and creates an isolated worktree. Only Git accepts `--repo`, `--branch`, and `--base`. BET runs `bet worktree create` on the server and starts in the new Perforce project directory. Direct requires an existing directory on that host and provides no isolation. Both new modes require nstack 1.4.0 or later. All modes support `--model`, `--effort`, and `--env`. The parent receives questions and completion reports. Closing the tab preserves files and worktrees.
+
 Agent targets are either a unique live agent name or the pane ID that currently hosts the agent. Terminal IDs and bare agent-kind labels are not agent targets. Agents started through `agent start` require a name; manually launched agents remain unnamed and use their pane ID.
 
 `agent start` activates an existing available shell pane: the pane's interactive shell must own the foreground, with no foreground command, editor, or agent running. Topology must be created separately. Names are unique among live agents and must match `[a-z][a-z0-9_-]{0,31}`. The kind selects Herdr's canonical interactive executable, while arguments after `--` are passed to that executable. Supported kinds are `pi`, `claude`, `codex`, `gemini`, `cursor`, `devin`, `agy`, `cline`, `omp`, `mastracode`, `opencode`, `copilot`, `kimi`, `kiro`, `droid`, `amp`, `grok`, `hermes`, `kilo`, `qodercli`, `qwen`, `letta`, `maki`, and `muse`. A name follows the current pane occupant and is cleared when that agent exits, is released, or is replaced. Temporary detection uncertainty does not clear it.

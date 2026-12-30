@@ -148,6 +148,7 @@ operations::define_operations! {
     PreviewOpen(PreviewOpenParams) => "preview.open", true, false;
     AgentHandoffReview(AgentHandoffReviewParams) => "agent.handoff_review", true, false;
     AgentHandoffImplement(AgentHandoffImplementParams) => "agent.handoff_implement", true, false;
+    AgentHandoffImplementAt(AgentHandoffImplementAtParams) => "agent.handoff_implement.at", true, false;
     AgentHandoffImplementReply(AgentHandoffImplementReplyParams) => "agent.handoff_implement.reply", true, false;
     AgentHandoffImplementClose(AgentHandoffImplementCloseParams) => "agent.handoff_implement.close", true, false;
 }

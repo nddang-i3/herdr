@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crate::detect::{agent_label, parse_agent_label, Agent};
 
-use super::schema::AgentHandoffImplementParams;
+use super::schema::{ImplementTarget, Method};
 
 // Shared metadata on the implementer terminal, also available through agent.get.
 pub(crate) const IMPL_ID: &str = "herdr_impl_id";
@@ -29,21 +29,32 @@ pub(crate) fn harness(kind: &str) -> Result<Agent, String> {
 
 /// Check the nstack `implement` skill in the target machine and repo using the harness CLI.
 /// This runs on the socket worker before sending the launch to the app loop.
-pub(super) fn check_availability(
-    params: &AgentHandoffImplementParams,
-) -> Result<(), (&'static str, String)> {
-    let kind = harness(&params.kind).map_err(|message| ("implement_unavailable", message))?;
-    let cwd = Path::new(&params.repo_root);
-    if !cwd.is_absolute() || !cwd.is_dir() {
-        return Err((
-            "invalid_implement_repo",
-            "repo_root must be an absolute path to an existing Git repository on the server".into(),
-        ));
-    }
-
+pub(super) fn check_availability(method: &Method) -> Result<(), (&'static str, String)> {
+    let (task, cwd, non_git) = match method {
+        Method::AgentHandoffImplement(p) => (&p.task, Some(Path::new(&p.repo_root)), false),
+        Method::AgentHandoffImplementAt(p) => (
+            &p.task,
+            match &p.target {
+                ImplementTarget::Direct { cwd } => Some(Path::new(cwd)),
+                ImplementTarget::Bet => None,
+            },
+            true,
+        ),
+        _ => return Ok(()),
+    };
+    let kind = harness(&task.kind).map_err(|message| ("implement_unavailable", message))?;
     let program = agent_label(kind);
     let mut command = crate::noninteractive_process::command(program);
-    command.args(["plugin", "list", "--json"]).current_dir(cwd);
+    command.args(["plugin", "list", "--json"]);
+    if let Some(cwd) = cwd {
+        if !cwd.is_absolute() || !cwd.is_dir() {
+            return Err((
+                "invalid_implement_repo",
+                "expected an absolute path to an existing directory on the server".into(),
+            ));
+        }
+        command.current_dir(cwd);
+    }
     if kind == Agent::Codex {
         command.args(["--marketplace", "nstack"]);
     }
@@ -84,16 +95,17 @@ pub(super) fn check_availability(
             format!("{program} plugin list did not return JSON"),
         )
     })?;
-    if !has_implement_skill(kind, &plugins) {
+    let minor = if non_git { 4 } else { 2 };
+    if !has_implement_skill(kind, &plugins, non_git) {
         return Err((
             "implement_skill_unavailable",
-            format!("enable nstack 1.2.0 or newer in {program} on the target machine"),
+            format!("enable nstack 1.{minor}.0 or newer in {program} on the target machine"),
         ));
     }
     Ok(())
 }
 
-fn has_implement_skill(kind: Agent, plugins: &serde_json::Value) -> bool {
+fn has_implement_skill(kind: Agent, plugins: &serde_json::Value, non_git: bool) -> bool {
     let (entries, key, name) = match kind {
         Agent::Codex => (&plugins["installed"], "pluginId", "nstack@nstack"),
         Agent::Claude => (plugins, "id", "nstack@nstack"),
@@ -104,14 +116,17 @@ fn has_implement_skill(kind: Agent, plugins: &serde_json::Value) -> bool {
         entries.iter().any(|entry| {
             entry[key] == name
                 && entry["enabled"] == true
-                && match kind {
-                    Agent::Codex => entry["version"].as_str().is_some_and(|version| {
+                && (!(non_git || kind == Agent::Codex)
+                    || entry["version"].as_str().is_some_and(|version| {
                         let mut parts = version.split('.');
                         let major = parts.next().and_then(|part| part.parse::<u64>().ok());
                         let minor = parts.next().and_then(|part| part.parse::<u64>().ok());
                         matches!(major, Some(2..))
-                            || (major == Some(1) && matches!(minor, Some(2..)))
-                    }),
+                            || (major == Some(1)
+                                && minor.is_some_and(|v| v >= if non_git { 4 } else { 2 }))
+                    }))
+                && match kind {
+                    Agent::Codex => true,
                     Agent::Claude => entry["installPath"].as_str().is_some_and(|path| {
                         Path::new(path).join("skills/implement/SKILL.md").is_file()
                     }),
@@ -128,6 +143,22 @@ fn has_implement_skill(kind: Agent, plugins: &serde_json::Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn has_implement_skill(kind: Agent, plugins: &serde_json::Value) -> bool {
+        super::has_implement_skill(kind, plugins, false)
+    }
+
+    #[test]
+    fn non_git_needs_mode_aware_skill() {
+        for (version, expected) in [("1.3.0", false), ("1.4.0", true), ("2.0.0", true)] {
+            let plugins =
+                json!([{"name":"nstack","enabled":true,"skills":["implement"],"version":version}]);
+            assert_eq!(
+                super::has_implement_skill(Agent::Antigravity, &plugins, true),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn native_implement_availability_requires_an_enabled_implement_skill() {

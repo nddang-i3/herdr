@@ -1185,7 +1185,7 @@ impl App {
             Method::AgentHandoffReview(params) => {
                 return self.handle_agent_handoff_review(request.id, params);
             }
-            Method::AgentHandoffImplement(_) => {
+            Method::AgentHandoffImplement(_) | Method::AgentHandoffImplementAt(_) => {
                 return responses::encode_error(
                     request.id,
                     "invalid_request",

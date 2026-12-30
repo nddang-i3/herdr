@@ -3089,6 +3089,7 @@ impl HeadlessServer {
         if matches!(
             &msg.request.method,
             api::schema::Method::AgentHandoffImplement(_)
+                | api::schema::Method::AgentHandoffImplementAt(_)
         ) {
             let deferred_changed = self
                 .app

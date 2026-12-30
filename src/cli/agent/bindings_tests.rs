@@ -357,14 +357,58 @@ fn handoff_implement_parses_launch_reply_and_close() {
     else {
         panic!("expected implement launch")
     };
-    assert_eq!(launch.kind, "codex");
+    assert_eq!(launch.task.kind, "codex");
     assert_eq!(launch.repo_root, repo_root);
-    assert_eq!(launch.plan, "# Plan\nImplement feature X.\n");
+    assert_eq!(launch.task.plan, "# Plan\nImplement feature X.\n");
     assert_eq!(launch.branch.as_deref(), Some("feat/impl-x"));
     assert_eq!(launch.base.as_deref(), Some("master"));
-    assert_eq!(launch.model.as_deref(), Some("gpt-5.4"));
-    assert_eq!(launch.effort.as_deref(), Some("high"));
-    assert_eq!(launch.env.as_deref(), Some("uv run"));
+    assert_eq!(launch.task.model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(launch.task.effort.as_deref(), Some("high"));
+    assert_eq!(launch.task.env.as_deref(), Some("uv run"));
+
+    let launch_with = |extra: &[&str]| {
+        let mut args = vec!["handoff-implement", "launch", "claude", "--plan", plan_str];
+        args.extend_from_slice(extra);
+        parse(&args)
+    };
+    for (extra, target) in [
+        (&["--mode", "bet"][..], serde_json::json!({"mode":"bet"})),
+        (
+            &["--mode", "direct", "--cwd", repo_root],
+            serde_json::json!({"mode":"direct","cwd":repo_root}),
+        ),
+    ] {
+        let Operation::HandoffImplement(ImplementOperation::LaunchAt(at)) =
+            launch_with(extra).unwrap()
+        else {
+            panic!("expected a non-Git launch")
+        };
+        let method = Method::AgentHandoffImplementAt(at);
+        let packet = serde_json::to_value(&method).unwrap();
+        assert_eq!(packet["method"], "agent.handoff_implement.at");
+        assert_eq!(packet["params"]["target"], target);
+        assert!(packet["params"].get("repo_root").is_none());
+        assert_eq!(serde_json::from_value::<Method>(packet).unwrap(), method);
+    }
+    for extra in [
+        &["--mode", "direct"][..],
+        &["--mode", "direct", "--cwd", ""],
+        &[
+            "--mode",
+            "direct",
+            "--cwd",
+            repo_root,
+            "--branch",
+            "feat/ignore",
+        ],
+        &["--mode", "bet", "--cwd", repo_root],
+        &["--mode", "bet", "--repo", repo_root],
+        &["--mode", "bet", "--base", "HEAD"],
+        &["--cwd", repo_root],
+        &["--mode", "unknown"],
+    ] {
+        assert!(launch_with(extra).is_err(), "{extra:?}");
+    }
 
     let Operation::HandoffImplement(ImplementOperation::Reply(reply)) =
         parse(&["handoff-implement", "reply", "impl-3", "Use option A"]).unwrap()

@@ -1228,6 +1228,56 @@
     },
     "request": {
       "$defs": {
+        "AgentHandoffImplementAtParams": {
+          "additionalProperties": false,
+          "properties": {
+            "effort": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "env": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string"
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "parent_pane_id": {
+              "description": "Launcher pane in the destination workspace, when launched from Herdr.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "plan": {
+              "description": "Free-form markdown implementation plan.",
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/schemas/request/$defs/ImplementTarget"
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "workspace_id",
+            "kind",
+            "plan",
+            "target"
+          ],
+          "type": "object"
+        },
         "AgentHandoffImplementCloseParams": {
           "properties": {
             "impl_id": {
@@ -1295,9 +1345,9 @@
           },
           "required": [
             "workspace_id",
-            "repo_root",
             "kind",
-            "plan"
+            "plan",
+            "repo_root"
           ],
           "type": "object"
         },
@@ -2299,6 +2349,42 @@
             "match_event"
           ],
           "type": "object"
+        },
+        "ImplementTarget": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "Provision a fresh Perforce worktree using bet.",
+              "properties": {
+                "mode": {
+                  "const": "bet",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "mode"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Use an existing absolute directory on the server without provisioning.",
+              "properties": {
+                "cwd": {
+                  "type": "string"
+                },
+                "mode": {
+                  "const": "direct",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "mode",
+                "cwd"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "IntegrationInstallParams": {
           "properties": {
@@ -6566,6 +6652,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/AgentHandoffImplementParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.handoff_implement.at",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentHandoffImplementAtParams"
             }
           },
           "required": [
