@@ -376,6 +376,18 @@ herdr agent handoff-implement close impl-1
 
 Git is the default and creates an isolated worktree. Only Git accepts `--repo`, `--branch`, and `--base`. BET runs `bet worktree create` on the server and starts in the new Perforce project directory. Direct requires an existing directory on that host and provides no isolation. Both new modes require nstack 1.4.0 or later. All modes support `--model`, `--effort`, and `--env`. The parent receives questions and completion reports. Closing the tab preserves files and worktrees.
 
+Use `agent handoff-review` from the author’s Herdr pane to inspect an existing target with the nstack `review` skill. Each example launches one independent review.
+
+```bash
+herdr agent handoff-review codex --base main --intent 'Fix cache invalidation' --constraint 'Preserve the API'
+herdr agent handoff-review claude --mode bet --worktree farm --cl 43000 --intent 'Keep worker startup reliable' --constraint 'Preserve local builds'
+herdr agent handoff-review agy --mode direct --cwd "$HOME" --scope 'Worker configuration on host B over SSH' --intent 'Check worker readiness' --constraint 'Leave services running'
+```
+
+Git is the default and requires one of `--base`, `--commit`, or `--uncommitted`. BET uses an existing registered worktree by name or path, defaulting to the current worktree. It reviews all opened files by default. Use `--cl N` for one pending or submitted change, or `--cl N --shelved` for its shelf. Pending edits must belong to the selected Perforce client. Direct uses an existing local `--cwd`. Describe the files, artifacts or remote host in `--scope` or the intent. Remote inspection runs from the launch host. Both non-Git modes require nstack 1.5.0 or later.
+
+Provide two to five `--intent` and `--constraint` statements including at least one intent. The reviewer reports back to its author and closes after delivery unless you pass `--keep-open`. Reviews never provision a worktree.
+
 Agent targets are either a unique live agent name or the pane ID that currently hosts the agent. Terminal IDs and bare agent-kind labels are not agent targets. Agents started through `agent start` require a name; manually launched agents remain unnamed and use their pane ID.
 
 `agent start` activates an existing available shell pane: the pane's interactive shell must own the foreground, with no foreground command, editor, or agent running. Topology must be created separately. Names are unique among live agents and must match `[a-z][a-z0-9_-]{0,31}`. The kind selects Herdr's canonical interactive executable, while arguments after `--` are passed to that executable. Supported kinds are `pi`, `claude`, `codex`, `gemini`, `cursor`, `devin`, `agy`, `cline`, `omp`, `mastracode`, `opencode`, `copilot`, `kimi`, `kiro`, `droid`, `amp`, `grok`, `hermes`, `kilo`, `qodercli`, `qwen`, `letta`, `maki`, and `muse`. A name follows the current pane occupant and is cleared when that agent exits, is released, or is replaced. Temporary detection uncertainty does not clear it.

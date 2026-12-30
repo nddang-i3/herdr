@@ -1414,7 +1414,7 @@
               "type": "string"
             },
             "worktree": {
-              "description": "Absolute worktree path on the server.",
+              "description": "Absolute working directory on the server or a registered BET worktree name.",
               "type": "string"
             }
           },
@@ -4145,6 +4145,49 @@
               "properties": {
                 "type": {
                   "const": "uncommitted",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Inspect an existing BET worktree, optionally limited to one changelist.",
+              "properties": {
+                "cl": {
+                  "format": "uint32",
+                  "minimum": 1,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "shelved": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "const": "bet",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Inspect files, configuration or other artifacts from an existing directory.",
+              "properties": {
+                "scope": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "direct",
                   "type": "string"
                 }
               },
