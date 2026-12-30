@@ -3228,7 +3228,7 @@ mod tests {
         app.terminal_runtimes
             .get(&tid)
             .unwrap()
-            .test_process_pty_bytes(b"\x1b[1;3H\x1b[K\x1b[2mAsk a question\x1b[0m");
+            .test_process_pty_bytes(b"\x1b[1;3H\x1b[K\x1b[2m\x1b[38;2;224;224;224m\x1b[48;2;58;58;58mAsk Codex to do anything\x1b[0m");
         let event = tokio::time::timeout(Duration::from_secs(2), app.event_rx.recv())
             .await
             .unwrap()

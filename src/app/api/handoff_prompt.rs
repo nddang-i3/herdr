@@ -1,6 +1,7 @@
 //! Idle means the agent is not running a turn. It can still have unsent input.
 use crate::detect::Agent;
 use crate::terminal::TerminalRuntime;
+use unicode_width::UnicodeWidthStr;
 
 pub(super) fn ready(runtime: &TerminalRuntime, agent: Agent) -> bool {
     let revision = runtime.content_seq();
@@ -26,14 +27,15 @@ pub(super) fn ready(runtime: &TerminalRuntime, agent: Agent) -> bool {
 
 fn empty_composer(screen: &str, marker: char) -> bool {
     let mut below_blank = true;
-    let mut need_top_border = false;
-    let mut below_border = false;
+    let mut need_top_border = None;
+    let mut below_border = None;
     let mut text = String::new();
     for line in screen.lines().rev() {
         text.clear();
         let mut placeholder = false;
-        // Ghostty resets styles at run boundaries. A faint suggestion after
-        // the marker is not input, even if its wording changes between turns.
+        // Ghostty emits separate SGRs for faint, foreground and background.
+        // Colour components (including 0, 2 and 22) are not style changes.
+        let mut faint = false;
         let mut runs = line.split('\x1b');
         text.push_str(runs.next().unwrap_or_default());
         for run in runs {
@@ -41,7 +43,12 @@ fn empty_composer(screen: &str, marker: char) -> bool {
                 .strip_prefix('[')
                 .and_then(|s| s.split_once('m'))
                 .unwrap_or(("", run));
-            if style == "2" && text.trim().strip_prefix(marker) == Some("") {
+            match style {
+                "2" => faint = true,
+                "" | "0" | "22" => faint = false,
+                _ => {}
+            }
+            if faint && text.trim().strip_prefix(marker) == Some("") {
                 placeholder |= !value.trim().is_empty();
             } else {
                 text.push_str(value);
@@ -49,8 +56,18 @@ fn empty_composer(screen: &str, marker: char) -> bool {
         }
         let trimmed = text.trim();
         let border = trimmed.starts_with("───") && trimmed.chars().all(|c| c == '─');
-        if need_top_border {
-            return border;
+        if let Some(width) = need_top_border {
+            // Claude shortens the rule before a session name down to zero
+            // dashes in narrow splits. The label still spans the lower rule.
+            let top = text.trim_end();
+            return border
+                || (marker == '❯'
+                    && top.width() == width
+                    && top
+                        .trim_start_matches('─')
+                        .strip_prefix(' ')
+                        .and_then(|label| label.strip_suffix(" ─"))
+                        .is_some_and(|label| !label.is_empty() && !label.starts_with(' ')));
         }
         if let Some(body) = trimmed.strip_prefix(marker) {
             // A blank first line of a multiline draft is still occupied.
@@ -58,14 +75,14 @@ fn empty_composer(screen: &str, marker: char) -> bool {
             if !body.trim().is_empty() {
                 return false;
             }
-            if !below_border {
+            if below_border.is_none() {
                 return marker == '›' && below_blank && placeholder;
             }
             // A continuation line can itself contain a prompt marker.
-            need_top_border = true;
+            need_top_border = below_border;
         }
         below_blank = trimmed.is_empty();
-        below_border = border;
+        below_border = border.then(|| trimmed.chars().count());
     }
     false
 }
@@ -100,6 +117,36 @@ mod tests {
             assert!(!ready(&runtime, agent), "{agent:?}");
             runtime.test_process_pty_bytes(b"\x1b[2J");
             assert!(!ready(&runtime, agent), "{agent:?}");
+        }
+    }
+
+    #[test]
+    fn faint_ends_at_a_reset_even_after_colour_changes() {
+        for reset in ["0", "22", ""] {
+            let screen = format!("› \x1b[2m\x1b[38;2;22;0;2mhint\x1b[{reset}m draft");
+            assert!(!empty_composer(&screen, '›'));
+        }
+        assert!(!empty_composer("› \x1b[38;2;1;2;3mdraft", '›'));
+    }
+
+    #[tokio::test]
+    async fn named_claude_needs_an_empty_row_and_a_plain_lower_rule() {
+        for prefix in ["", "─", "──", "────"] {
+            let top = format!("{prefix} my session ─");
+            let rule = "─".repeat(top.width());
+            for (row, below, expected) in [
+                ("❯\u{a0}\x1b[2mTry something\x1b[0m", rule.as_str(), true),
+                ("❯ ", "────", false),
+                ("❯ draft", rule.as_str(), false),
+                ("❯ ", "  next line\r\n────", false),
+                ("❯ ", "─── label ─", false),
+                ("❯ draft\r\n  ❯ ", "────", false),
+                ("❯ draft\r\n  ─── name ─\r\n  ❯ ", "────", false),
+            ] {
+                let screen = format!("\x1b[38;2;136;136;136m{top}\x1b[0m\r\n{row}\r\n{below}");
+                let runtime = TerminalRuntime::test_with_screen_bytes(80, 24, screen.as_bytes());
+                assert_eq!(ready(&runtime, Agent::Claude), expected, "{screen:?}");
+            }
         }
     }
 
