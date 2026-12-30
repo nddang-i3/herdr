@@ -339,6 +339,8 @@ pub struct KeysConfig {
     pub prefix: BindingConfig,
     /// Open keybinding help. Default: "prefix+?"
     pub help: BindingConfig,
+    /// Show active account quotas. Default: "alt+u"
+    pub usage: BindingConfig,
     /// Open settings. Default: "prefix+s"
     pub settings: BindingConfig,
     /// Create a new workspace. Default: "prefix+shift+n"
@@ -476,6 +478,8 @@ pub(crate) struct KeysConfigOverlay {
     extra_prefixes: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     help: Option<BindingConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     settings: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -645,6 +649,7 @@ impl<'de> Deserialize<'de> for KeysConfig {
         }
 
         apply_field!(help);
+        apply_field!(usage);
         apply_field!(settings);
         apply_field!(new_workspace);
         apply_field!(new_worktree);
@@ -750,6 +755,7 @@ impl KeysConfig {
 
         profile.prefix = Some(self.prefix.clone());
         copy_effective_action_field!(help, keybinds.help);
+        copy_effective_action_field!(usage, keybinds.usage);
         copy_effective_action_field!(settings, keybinds.settings);
         copy_effective_action_field!(new_workspace, keybinds.new_workspace);
         copy_effective_action_field!(new_worktree, keybinds.new_worktree);
@@ -1124,6 +1130,7 @@ impl Default for KeysConfig {
         Self {
             prefix: BindingConfig::one("ctrl+b"),
             help: BindingConfig::one("prefix+?"),
+            usage: BindingConfig::one("alt+u"),
             settings: BindingConfig::one("prefix+s"),
             new_workspace: BindingConfig::one("prefix+shift+n"),
             new_worktree: BindingConfig::one("prefix+shift+g"),

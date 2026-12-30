@@ -693,6 +693,10 @@ impl ClientShellState {
             self.navigate_workspace_id = None;
             outcome.repaint = true;
         }
+        if matches!(self.overlay, Some(ClientShellOverlay::Usage)) {
+            self.usage_mouse(mouse, outcome);
+            return;
+        }
         if matches!(self.overlay, Some(ClientShellOverlay::Onboarding)) {
             if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                 && super::contains(self.hits.overlay_primary, point)
@@ -2036,6 +2040,10 @@ impl ClientShellState {
                     self.agent_scroll = 0;
                     self.persist_chrome_preferences(outcome);
                     outcome.repaint = true;
+                    return;
+                }
+                if super::contains(self.hits.usage_launcher, point) {
+                    self.open_usage(outcome);
                     return;
                 }
                 if self.handle_endpoint_machine_click(point, outcome) {

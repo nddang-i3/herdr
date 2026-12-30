@@ -37,6 +37,7 @@ mod state;
 mod surface_patch;
 mod task_tabs;
 mod text_editor;
+mod usage;
 mod word_selection;
 mod worktrees;
 use text_editor::TextEditor;

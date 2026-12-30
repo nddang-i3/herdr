@@ -144,6 +144,10 @@ impl ClientShellState {
                 &self.config.palette,
             );
         }
+        // This client-only overlay also works before the active server has a surface.
+        if matches!(self.overlay, Some(ClientShellOverlay::Usage)) {
+            self.hits.usage = self.usage.render(&mut buffer, &self.config.palette);
+        }
         FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, None, &[])
     }
 
@@ -170,19 +174,20 @@ impl ClientShellState {
                     && pending.target.endpoint_id == self.active_endpoint_id
                     && self.navigation_target_valid(&pending.target)
             });
-        if self.snapshot.is_none() || self.pane_surface.is_none() {
+        let (Some(snapshot), Some(surface)) =
+            (self.snapshot.as_deref(), self.pane_surface.as_ref())
+        else {
             return Some(self.compose_unavailable(cols, rows).into());
-        }
-        let snapshot = self.snapshot.as_deref()?;
+        };
         // Do not compose a retained surface while waiting for its matching snapshot or
-        // connection generation.
+        // connection generation. Usage can still render on the unavailable screen.
         if self.pending_pane_surface.is_some()
             || self.pane_surface_generation != self.active_snapshot_generation
+            || snapshot.revision != surface.projection_revision
         {
-            return None;
-        }
-        let surface = self.pane_surface.as_ref()?;
-        if snapshot.revision != surface.projection_revision {
+            if matches!(self.overlay, Some(ClientShellOverlay::Usage)) {
+                return Some(self.compose_unavailable(cols, rows).into());
+            }
             return None;
         }
         let layout = self.layout(cols, rows);
@@ -656,6 +661,10 @@ impl ClientShellState {
                     render::render_context_menu(&mut composed, menu, &self.config.palette)?;
                 occlusion.cover(rendered.area);
                 self.hits.context_menu_rows = rendered.menu_rows;
+                None
+            } else if matches!(overlay, ClientShellOverlay::Usage) {
+                self.hits.usage = self.usage.render(&mut composed, &self.config.palette);
+                occlusion.cover(self.hits.usage.area);
                 None
             } else if let ClientShellOverlay::GlobalMenu(menu) = overlay {
                 let rendered = render::render_global_menu(

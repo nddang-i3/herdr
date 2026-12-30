@@ -494,6 +494,12 @@
           "description": "Open keybinding help."
         },
         {
+          "key": "keys.usage",
+          "type": "keybinding",
+          "default": "\"alt+u\"",
+          "description": "Show active account quotas."
+        },
+        {
           "key": "keys.settings",
           "type": "keybinding",
           "default": "\"prefix+s\"",
