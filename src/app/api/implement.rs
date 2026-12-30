@@ -697,7 +697,11 @@ impl App {
         for mut item in deliveries {
             if self.parse_pane_id(&item.parent_pane_id).is_some() {
                 item.retries = 0;
-                self.schedule_impl_delivery_retry(item.parent_pane_id.clone());
+                self.schedule_impl_delivery_retry(
+                    item.parent_pane_id.clone(),
+                    IMPL_DELIVERY_RETRY_DELAY,
+                    None,
+                );
                 self.deferred_impl_deliveries.push(item);
             }
         }
@@ -1193,7 +1197,7 @@ impl App {
                 })
                 .collect();
         } else if update.state == AgentState::Idle {
-            self.flush_deferred_impl_deliveries_for_pane(update.ws_idx, update.pane_id);
+            self.flush_deferred_impl_deliveries_for_pane(update.ws_idx, update.pane_id, None);
         }
     }
 
@@ -1238,9 +1242,13 @@ impl App {
             .collect();
     }
 
-    pub(crate) fn handle_impl_delivery_retry(&mut self, parent_pane_id: &str) {
+    pub(crate) fn handle_impl_delivery_retry(
+        &mut self,
+        parent_pane_id: &str,
+        agy_revision: Option<u64>,
+    ) {
         self.pending_impl_retry_parents.remove(parent_pane_id);
-        self.flush_deferred_impl_deliveries(parent_pane_id);
+        self.flush_deferred_impl_deliveries(parent_pane_id, agy_revision);
     }
 
     fn evict_stale_impl_deliveries(&mut self, impl_id: &str, kind: ImplDeliveryKind) {
@@ -1248,7 +1256,12 @@ impl App {
             .retain(|item| !(item.impl_id == impl_id && item.kind == kind));
     }
 
-    fn schedule_impl_delivery_retry(&mut self, parent_pane_id: String) {
+    fn schedule_impl_delivery_retry(
+        &mut self,
+        parent_pane_id: String,
+        delay: Duration,
+        agy_revision: Option<u64>,
+    ) {
         if !self
             .pending_impl_retry_parents
             .insert(parent_pane_id.clone())
@@ -1261,9 +1274,12 @@ impl App {
         };
         let event_tx = self.event_tx.clone();
         handle.spawn(async move {
-            tokio::time::sleep(IMPL_DELIVERY_RETRY_DELAY).await;
+            tokio::time::sleep(delay).await;
             let _ = event_tx
-                .send(AppEvent::RetryImplDelivery { parent_pane_id })
+                .send(AppEvent::RetryImplDelivery {
+                    parent_pane_id,
+                    agy_revision,
+                })
                 .await;
         });
     }
@@ -1322,6 +1338,7 @@ impl App {
             self.deferred_impl_deliveries
                 .retain(|item| item.impl_id != impl_id || item.kind.is_terminal());
         }
+        tracing::info!(%impl_id, %parent_pane_id, ?kind, "queued implementer notification");
         self.deferred_impl_deliveries.push(PendingImplDelivery {
             impl_id,
             kind,
@@ -1329,22 +1346,23 @@ impl App {
             message,
             retries: 0,
         });
-        self.flush_deferred_impl_deliveries(&parent_pane_id);
+        self.flush_deferred_impl_deliveries(&parent_pane_id, None);
     }
 
-    pub(crate) fn flush_deferred_impl_deliveries(&mut self, parent_pane_id: &str) {
+    fn flush_deferred_impl_deliveries(&mut self, parent_pane_id: &str, agy_revision: Option<u64>) {
         let Some((ws_idx, pane_id)) = self.parse_pane_id(parent_pane_id) else {
             self.deferred_impl_deliveries
                 .retain(|item| item.parent_pane_id != parent_pane_id);
             return;
         };
-        self.flush_deferred_impl_deliveries_for_pane(ws_idx, pane_id);
+        self.flush_deferred_impl_deliveries_for_pane(ws_idx, pane_id, agy_revision);
     }
 
     fn flush_deferred_impl_deliveries_for_pane(
         &mut self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
+        agy_revision: Option<u64>,
     ) {
         let has_matching = self.deferred_impl_deliveries.iter().any(|item| {
             self.parse_pane_id(&item.parent_pane_id)
@@ -1377,28 +1395,50 @@ impl App {
             drop_matching(self);
             return;
         };
-        if matches!(terminal.state, AgentState::Blocked | AgentState::Working)
-            || terminal.managed_agent_launch_pending()
-        {
+        let Some(current_public_id) = self.public_pane_id(ws_idx, pane_id) else {
+            drop_matching(self);
             return;
-        }
+        };
         let Some(expected_agent) = terminal.effective_known_agent() else {
-            drop_matching(self);
-            return;
-        };
-        let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
-            drop_matching(self);
-            return;
-        };
-        if !super::handoff_prompt::ready(runtime, expected_agent) {
-            // A draft can be cleared without any agent state transition.
-            // Waiting for it must not spend the queue-full retry budget.
-            if let Some(id) = self.public_pane_id(ws_idx, pane_id) {
-                self.schedule_impl_delivery_retry(id);
+            if terminal.managed_agent_launch_pending()
+                || matches!(terminal.state, AgentState::Working | AgentState::Blocked)
+            {
+                self.schedule_impl_delivery_retry(
+                    current_public_id,
+                    super::handoff_prompt::RECHECK_DELAY,
+                    None,
+                );
+            } else {
+                drop_matching(self);
             }
+            return;
+        };
+        let Some(runtime) =
+            self.state
+                .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
+        else {
+            drop_matching(self);
+            return;
+        };
+        // No state event is guaranteed after a draft clears or a foreground
+        // turn ends while a background task is running. Keep one timer per
+        // parent and reserve the retry budget for rejected writes.
+        if let super::handoff_prompt::Readiness::Wait(revision) =
+            super::handoff_prompt::check(terminal, runtime, expected_agent, agy_revision)
+        {
+            self.schedule_impl_delivery_retry(
+                current_public_id,
+                super::handoff_prompt::RECHECK_DELAY,
+                revision,
+            );
             return;
         }
         if !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
+            self.schedule_impl_delivery_retry(
+                current_public_id,
+                super::handoff_prompt::RECHECK_DELAY,
+                None,
+            );
             return;
         }
 
@@ -1423,19 +1463,18 @@ impl App {
             .map(|item| item.message.as_str())
             .collect::<Vec<_>>()
             .join(" ; ");
-        let current_public_id = self
-            .public_pane_id(ws_idx, pane_id)
-            .unwrap_or_else(|| ready[0].parent_pane_id.clone());
-        let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
-            return;
-        };
         match super::agents::queue_agent_prompt_submission(
             runtime,
             Some(expected_agent),
             &combined,
             None,
         ) {
-            Ok(_) => {}
+            Ok(_) => {
+                for item in ready {
+                    tracing::info!(impl_id = %item.impl_id, parent_pane_id = %current_public_id,
+                        kind = ?item.kind, "parent PTY accepted implementer notification for submission");
+                }
+            }
             Err(super::agents::PromptSubmissionError::QueueFull(_)) => {
                 let mut requeued = false;
                 for mut item in ready {
@@ -1443,10 +1482,17 @@ impl App {
                         item.retries += 1;
                         self.deferred_impl_deliveries.push(item);
                         requeued = true;
+                    } else {
+                        tracing::warn!(impl_id = %item.impl_id, parent_pane_id = %current_public_id,
+                            kind = ?item.kind, "implementer notification retries exhausted");
                     }
                 }
                 if requeued {
-                    self.schedule_impl_delivery_retry(current_public_id);
+                    self.schedule_impl_delivery_retry(
+                        current_public_id,
+                        IMPL_DELIVERY_RETRY_DELAY,
+                        None,
+                    );
                 }
             }
             Err(err) => {
@@ -2505,7 +2551,7 @@ mod tests {
         let mut next_seq = 1;
         let files = allocate_impl_files(&dir, &mut next_seq, "# Plan\nImplement X").unwrap();
 
-        let (mut app, _parent_pane, parent_public_id, _parent_tid, mut parent_rx) =
+        let (mut app, _parent_pane, parent_public_id, parent_tid, mut parent_rx) =
             test_app_with_parent_runtime();
 
         let impl_tab = app.state.workspaces[0].test_add_tab(Some("Impl · feat/demo"));
@@ -2549,6 +2595,7 @@ mod tests {
             false,
         ));
         let msg = recv_submitted(&mut parent_rx).await;
+        super::super::handoff_prompt::redraw_parent(&app, &parent_tid).await;
         assert!(msg.contains("[impl-1] needs decision"));
         assert_eq!(msg.contains("branch "), mode == ImplMode::Git);
         assert_eq!(
@@ -2594,6 +2641,7 @@ mod tests {
             false,
         ));
         let finished_msg = recv_submitted(&mut parent_rx).await;
+        super::super::handoff_prompt::redraw_parent(&app, &parent_tid).await;
         assert!(finished_msg.contains("[impl-1] finished"));
         assert!(finished_msg.contains(&files.report_path.display().to_string()));
         assert_eq!(app.state.workspaces[0].tabs.len(), 2);
@@ -2689,7 +2737,7 @@ mod tests {
         let dir = unique_temp_dir("direct-tab");
         let mut next_seq = 1;
         let files = allocate_impl_files(&dir, &mut next_seq, "# Plan").unwrap();
-        let (mut app, _parent_pane, parent_public_id, _parent_tid, mut parent_rx) =
+        let (mut app, _parent_pane, parent_public_id, parent_tid, mut parent_rx) =
             test_app_with_parent_runtime();
 
         let impl_tab = app.state.workspaces[0].test_add_tab(Some("Impl · direct"));
@@ -2715,6 +2763,7 @@ mod tests {
             false,
         ));
         let q1 = recv_submitted(&mut parent_rx).await;
+        super::super::handoff_prompt::redraw_parent(&app, &parent_tid).await;
         assert!(q1.contains("needs decision"), "{q1}");
 
         // 2. User answers directly in the implementer tab (question.md NOT cleared),
@@ -2733,6 +2782,7 @@ mod tests {
             false,
         ));
         let q2 = recv_submitted(&mut parent_rx).await;
+        super::super::handoff_prompt::redraw_parent(&app, &parent_tid).await;
         assert!(q2.contains("needs decision"), "{q2}");
 
         // 3. User answers directly in the tab again (question.md STILL has Question 2),
@@ -3208,6 +3258,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn busy_parent_batches_completions_without_an_idle_event() {
+        let (mut app, _, public, tid, mut rx) = test_app_with_parent_runtime();
+        app.state.terminals.get_mut(&tid).unwrap().state = AgentState::Working;
+        for id in ["impl-27", "impl-28"] {
+            app.deliver_or_queue_impl_notification(
+                id.into(),
+                ImplDeliveryKind::Finished,
+                public.clone(),
+                format!("[{id}] finished"),
+            );
+        }
+        assert_eq!(app.pending_impl_retry_parents.len(), 1);
+        assert_eq!(app.deferred_impl_deliveries.len(), 2);
+        assert!(rx.try_recv().is_err());
+        // A timer alone cannot authorize submission or consume a write retry.
+        for _ in 0..=MAX_DELIVERY_RETRIES {
+            app.flush_deferred_impl_deliveries(&public, None);
+            assert_eq!(app.pending_impl_retry_parents.len(), 1);
+            assert_eq!(app.deferred_impl_deliveries.len(), 2);
+            assert!(app
+                .deferred_impl_deliveries
+                .iter()
+                .all(|item| item.retries == 0));
+        }
+        // No parent update is dispatched. The scheduled retry must drain the queue.
+        app.state.terminals.get_mut(&tid).unwrap().state = AgentState::Idle;
+        let event = tokio::time::timeout(Duration::from_secs(2), app.event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        app.handle_internal_event_with_pane_updates(event);
+        assert_eq!(
+            recv_submitted(&mut rx).await,
+            "[impl-27] finished ; [impl-28] finished"
+        );
+        assert!(app.deferred_impl_deliveries.is_empty());
+        assert!(app.pending_impl_retry_parents.is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn implementer_callback_waits_for_parent_draft_on_first_attempt_and_retry() {
         let (mut app, _, public, tid, mut rx) = test_app_with_parent_runtime();
         let runtime = app.terminal_runtimes.get(&tid).unwrap();
@@ -3220,7 +3311,7 @@ mod tests {
         );
         assert_eq!(app.deferred_impl_deliveries.len(), 1);
         for _ in 0..=MAX_DELIVERY_RETRIES {
-            app.flush_deferred_impl_deliveries(&public);
+            app.flush_deferred_impl_deliveries(&public, None);
             assert_eq!(app.deferred_impl_deliveries[0].retries, 0);
             assert!(app.pending_impl_retry_parents.contains(&public));
         }
@@ -3296,6 +3387,7 @@ mod tests {
             false,
         ));
         let delivered = recv_submitted(&mut parent_rx).await;
+        super::super::handoff_prompt::redraw_parent(&app, &parent_tid).await;
         assert!(delivered.contains("exited without report"), "{delivered}");
         assert!(app.deferred_impl_deliveries.is_empty());
 
@@ -3309,8 +3401,8 @@ mod tests {
                     .into(),
             retries: 1,
         });
-        app.schedule_impl_delivery_retry(parent_public_id.clone());
-        app.schedule_impl_delivery_retry(parent_public_id.clone());
+        app.schedule_impl_delivery_retry(parent_public_id.clone(), IMPL_DELIVERY_RETRY_DELAY, None);
+        app.schedule_impl_delivery_retry(parent_public_id.clone(), IMPL_DELIVERY_RETRY_DELAY, None);
         assert_eq!(app.pending_impl_retry_parents.len(), 1);
 
         let event = tokio::time::timeout(Duration::from_secs(2), app.event_rx.recv())
@@ -3331,7 +3423,7 @@ mod tests {
         let dir = unique_temp_dir("direct-stall");
         let mut next_seq = 1;
         let files = allocate_impl_files(&dir, &mut next_seq, "# Plan").unwrap();
-        let (mut app, _parent_pane, parent_public_id, _parent_tid, mut parent_rx) =
+        let (mut app, _parent_pane, parent_public_id, parent_tid, mut parent_rx) =
             test_app_with_parent_runtime();
 
         let impl_tab = app.state.workspaces[0].test_add_tab(Some("Impl · direct-stall"));
@@ -3359,6 +3451,7 @@ mod tests {
         assert!(recv_submitted(&mut parent_rx)
             .await
             .contains("needs decision"));
+        super::super::handoff_prompt::redraw_parent(&app, &parent_tid).await;
 
         // 2. User answers directly in tab; implementer truncates question.md and stalls without report.
         app.handle_impl_pane_state_update(&make_update(

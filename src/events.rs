@@ -94,8 +94,11 @@ pub enum AppEvent {
         parent_pane_id: String,
         agy_revision: Option<u64>,
     },
-    /// Retry queued implementer notifications after a full parent input queue.
-    RetryImplDelivery { parent_pane_id: String },
+    /// Recheck implementer callback readiness or retry a rejected submission.
+    RetryImplDelivery {
+        parent_pane_id: String,
+        agy_revision: Option<u64>,
+    },
     /// Background Git or BET worktree creation for an implementer finished.
     ImplWorktreeReady(Box<crate::app::api::implement::ImplWorktreeReadyEvent>),
     /// Auto-close a completed reviewer tab after the parent PTY acknowledges notification delivery.

@@ -17,7 +17,7 @@ const REPORT_READ_CHUNK_BYTES: usize = 8 * 1024;
 const MAX_REPORT_SCAN_BYTES: u64 = 1024 * 1024;
 const MAX_DELIVERY_RETRIES: u8 = 3;
 const REVIEW_DELIVERY_RETRY_DELAY: Duration = Duration::from_millis(250);
-const REVIEW_RECHECK_DELAY: Duration = Duration::from_secs(1);
+const REVIEW_RECHECK_DELAY: Duration = super::handoff_prompt::RECHECK_DELAY;
 
 // Pin the caller when the review starts. A pane may return to a shell or
 // host another conversation (even with the same harness) before it ends.
@@ -36,20 +36,6 @@ fn parent_process(_terminal: &TerminalState, runtime: &TerminalRuntime) -> Optio
         return _terminal.effective_known_agent().map(|agent| (agent, 0));
     }
     super::super::agents::live_runtime_agent(runtime)
-}
-
-fn confirmed_review_prompt(
-    detection: crate::detect::AgentDetection,
-    previous: u64,
-    current: u64,
-) -> bool {
-    previous == current
-        && current.is_multiple_of(2)
-        && detection.state == AgentState::Idle
-        && detection.visible_idle
-        && !detection.skip_state_update
-        && !detection.visible_blocker
-        && !detection.visible_working
 }
 
 #[derive(Debug, Clone)]
@@ -882,49 +868,20 @@ impl App {
             return;
         }
 
-        // Agy can leave OSC 7501 at Working or Blocked after drawing a
-        // fresh idle prompt. A timer alone never authorizes input. Require
-        // the same quiescent PTY revision across a full readiness interval,
-        // visible idle evidence, and the usual live process/session checks.
-        let runtime = self
-            .state
-            .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws, pane);
-        let candidate = if agent == Some(Agent::Antigravity)
-            && matches!(terminal.state, AgentState::Working | AgentState::Blocked)
-            && terminal.hook_authority.is_none()
-            && !terminal.managed_agent_launch_pending()
-        {
-            runtime
-                .map(TerminalRuntime::content_seq)
-                .filter(|seq| seq.is_multiple_of(2))
-        } else {
-            None
-        };
-        let target = agent
-            .filter(|_| !terminal.managed_agent_launch_pending())
-            .and_then(|expected| {
-                let runtime = runtime?;
-                if terminal.state != AgentState::Idle {
-                    let revision = candidate.filter(|_| candidate == agy_revision)?;
-                    if runtime.synchronized_output_active() {
-                        return None;
-                    }
-                    let detection = crate::detect::detect_agent_with_osc(
-                        Some(expected),
-                        &runtime.detection_text(),
-                        &runtime.agent_osc_title(),
-                        &runtime.agent_osc_progress(),
-                    );
-                    if !confirmed_review_prompt(detection, revision, runtime.content_seq()) {
-                        return None;
-                    }
-                }
-                if !super::handoff_prompt::ready(runtime, expected) {
-                    return None;
-                }
-                let (live, pid) = parent_process(terminal, runtime)?;
-                (live == expected).then_some((runtime, live, pid))
-            });
+        let mut candidate = None;
+        let target = agent.and_then(|expected| {
+            let runtime =
+                self.state
+                    .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws, pane)?;
+            if let super::handoff_prompt::Readiness::Wait(revision) =
+                super::handoff_prompt::check(terminal, runtime, expected, agy_revision)
+            {
+                candidate = revision;
+                return None;
+            }
+            let (live, pid) = parent_process(terminal, runtime)?;
+            (live == expected).then_some((runtime, live, pid))
+        });
         let Some((runtime, live, pid)) = target else {
             self.schedule_review_delivery_retry(id.to_owned(), REVIEW_RECHECK_DELAY, candidate);
             return;
@@ -2472,6 +2429,7 @@ mod tests {
             "reviewer must remain open until parent PTY acknowledges submission"
         );
         let msg = recv_submitted(&mut parent_rx).await;
+        super::super::handoff_prompt::redraw_parent(&app, &parent_tid).await;
         assert!(msg.contains("[review-1] finished"));
         let close_ev = tokio::time::timeout(Duration::from_secs(2), app.event_rx.recv())
             .await
@@ -2492,6 +2450,7 @@ mod tests {
             false,
         ));
         let msg2 = recv_submitted(&mut parent_rx).await;
+        super::super::handoff_prompt::redraw_parent(&app, &parent_tid).await;
         assert!(msg2.contains("[review-2] finished"));
         assert!(
             tokio::time::timeout(Duration::from_millis(350), app.event_rx.recv())
@@ -2511,6 +2470,7 @@ mod tests {
         assert!(app.pending_review_reports.contains_key(&r4));
         assert!(app.find_pane(r4).is_some());
         let msg4 = recv_submitted(&mut parent_rx).await;
+        super::super::handoff_prompt::redraw_parent(&app, &parent_tid).await;
         assert!(msg4.contains("[review-4] idle without report"));
 
         // 4. Early undetected PaneDied with draft reports ExitedWithPartialReport (not Finished).
@@ -2545,49 +2505,6 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn review_prompt_requires_an_explicit_idle_signal_and_an_unchanged_pty() {
-        use crate::detect::AgentDetection;
-        let idle = AgentDetection {
-            state: AgentState::Idle,
-            visible_idle: true,
-            visible_working: false,
-            visible_blocker: false,
-            skip_state_update: false,
-        };
-        assert!(confirmed_review_prompt(idle, 2, 2));
-        assert!(!confirmed_review_prompt(idle, 2, 4));
-        assert!(!confirmed_review_prompt(idle, 3, 3));
-        for uncertain in [
-            AgentDetection {
-                visible_idle: false,
-                ..idle
-            },
-            AgentDetection {
-                skip_state_update: true,
-                ..idle
-            },
-            AgentDetection {
-                visible_blocker: true,
-                ..idle
-            },
-            AgentDetection {
-                visible_working: true,
-                ..idle
-            },
-            AgentDetection {
-                state: AgentState::Blocked,
-                ..idle
-            },
-            AgentDetection {
-                state: AgentState::Working,
-                ..idle
-            },
-        ] {
-            assert!(!confirmed_review_prompt(uncertain, 2, 2));
-        }
     }
 
     fn callback_fixture(app: &mut App, parent: &str) -> (crate::layout::PaneId, PathBuf) {
@@ -2629,6 +2546,54 @@ mod tests {
             .unwrap()
             .unwrap();
         app.handle_internal_event_with_pane_updates(event);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_review_and_implementation_wait_for_separate_parent_prompts() {
+        use crate::app::api::implement::{ImplDeliveryKind, PendingImplDelivery};
+        let (mut app, parent, public, tid, mut rx) = test_app_with_parent_runtime();
+        let (reviewer, path) = callback_fixture(&mut app, &public);
+        std::fs::write(&path, "review complete").unwrap();
+        app.handle_review_pane_state_update(&make_update(
+            reviewer,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        app.deferred_impl_deliveries.push(PendingImplDelivery {
+            impl_id: "impl-27".into(),
+            parent_pane_id: public.clone(),
+            kind: ImplDeliveryKind::Finished,
+            message: "[impl-27] finished".into(),
+            retries: 0,
+        });
+        app.handle_impl_pane_state_update(&make_update(
+            parent,
+            AgentState::Working,
+            AgentState::Idle,
+            false,
+        ));
+        assert_eq!(app.deferred_impl_deliveries.len(), 1);
+        assert!(app.pending_impl_retry_parents.contains(&public));
+        assert!(recv_submitted(&mut rx)
+            .await
+            .starts_with("[review-12] finished"));
+        next_review_event(&mut app).await;
+        assert!(app.find_pane(reviewer).is_none());
+
+        // Even after the Enter delay, no echo means the same stale prompt.
+        next_review_event(&mut app).await;
+        assert!(rx.try_recv().is_err());
+        app.terminal_runtimes
+            .get(&tid)
+            .unwrap()
+            .test_process_pty_bytes(b"\x1b[H");
+        next_review_event(&mut app).await;
+        assert_eq!(recv_submitted(&mut rx).await, "[impl-27] finished");
+        assert!(app.deferred_impl_deliveries.is_empty());
+        assert!(app.deferred_review_deliveries.is_empty());
+        assert!(rx.try_recv().is_err());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[tokio::test]

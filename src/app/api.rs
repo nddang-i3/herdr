@@ -135,8 +135,12 @@ impl App {
             self.handle_review_delivery_retry(&parent_pane_id, agy_revision);
             return Vec::new();
         }
-        if let AppEvent::RetryImplDelivery { parent_pane_id } = ev {
-            self.handle_impl_delivery_retry(&parent_pane_id);
+        if let AppEvent::RetryImplDelivery {
+            parent_pane_id,
+            agy_revision,
+        } = ev
+        {
+            self.handle_impl_delivery_retry(&parent_pane_id, agy_revision);
             return Vec::new();
         }
         if let AppEvent::ImplWorktreeReady(ready) = ev {
