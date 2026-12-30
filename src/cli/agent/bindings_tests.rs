@@ -284,6 +284,85 @@ fn handoff_review_preserves_explicit_targets_and_constraints() {
 }
 
 #[test]
+fn handoff_review_non_git_modes_are_explicit_and_round_trip() {
+    let launch = |extra: &[&str]| {
+        let mut args = vec![
+            "handoff-review",
+            "codex",
+            "--intent",
+            "Inspect",
+            "--constraint",
+            "No writes",
+            "--keep-open",
+        ];
+        args.extend_from_slice(extra);
+        parse(&args)
+    };
+    let dir = env!("CARGO_MANIFEST_DIR");
+    for (args, path, target) in [
+        (
+            &["--mode", "bet", "--worktree", "farm"][..],
+            "farm",
+            serde_json::json!({"type":"bet"}),
+        ),
+        (
+            &[
+                "--mode",
+                "bet",
+                "--worktree",
+                "farm",
+                "--cl",
+                "32",
+                "--shelved",
+            ],
+            "farm",
+            serde_json::json!({"type":"bet","cl":32,"shelved":true}),
+        ),
+        (
+            &["--mode", "direct", "--cwd", dir, "--scope", "worker on B"],
+            dir,
+            serde_json::json!({"type":"direct","scope":"worker on B"}),
+        ),
+        (
+            &["--mode", "direct", "--cwd", dir],
+            dir,
+            serde_json::json!({"type":"direct"}),
+        ),
+    ] {
+        let Operation::HandoffReview(review) = launch(args).unwrap() else {
+            panic!("expected review")
+        };
+        assert_eq!(review.worktree, path);
+        assert!(review.keep_open);
+        let method = Method::AgentHandoffReview(review);
+        let packet = serde_json::to_value(&method).unwrap();
+        assert_eq!(packet["params"]["target"], target);
+        assert_eq!(serde_json::from_value::<Method>(packet).unwrap(), method);
+    }
+    for bad in [
+        &[][..],
+        &["--mode", "git", "--cwd", dir, "--uncommitted"],
+        &["--mode", "direct"],
+        &["--mode", "direct", "--cwd", " "],
+        &["--mode", "direct", "--cwd", dir, "--scope", "a\nb"],
+        &["--mode", "direct", "--cwd", dir, "--cl", "2"],
+        &["--mode", "direct", "--cwd", dir, "--worktree", dir],
+        &["--mode", "direct", "--cwd", dir, "--uncommitted"],
+        &["--mode", "bet", "--cl", "0"],
+        &["--mode", "bet", "--cl", "abc"],
+        &["--mode", "bet", "--shelved"],
+        &["--mode", "bet", "--worktree", "  "],
+        &["--mode", "bet", "--branch", "branch"],
+        &["--mode", "bet", "--base", "main"],
+        &["--mode", "bet", "--commit", "abcd"],
+        &["--mode", "bet", "--scope", "test"],
+        &["--cl", "1", "--uncommitted"],
+    ] {
+        assert!(launch(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
 fn handoff_review_rejects_ambiguous_targets_and_invalid_packets() {
     let common = [
         "handoff-review",

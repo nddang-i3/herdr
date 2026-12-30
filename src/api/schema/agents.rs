@@ -262,9 +262,36 @@ pub struct AgentSessionInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ReviewTarget {
-    Branch { branch: String, base: String },
-    Commit { commit: String },
+    Branch {
+        branch: String,
+        base: String,
+    },
+    Commit {
+        commit: String,
+    },
     Uncommitted,
+    /// Inspect an existing BET worktree, optionally limited to one changelist.
+    Bet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cl: Option<std::num::NonZeroU32>,
+        #[serde(default, skip_serializing_if = "super::is_false")]
+        shelved: bool,
+    },
+    /// Inspect files, configuration or other artifacts from an existing directory.
+    Direct {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+}
+
+impl ReviewTarget {
+    pub(crate) fn mode(&self) -> &'static str {
+        match self {
+            Self::Bet { .. } => "bet",
+            Self::Direct { .. } => "direct",
+            Self::Branch { .. } | Self::Commit { .. } | Self::Uncommitted => "git",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -273,7 +300,7 @@ pub struct AgentHandoffReviewParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_pane_id: Option<String>,
     pub workspace_id: String,
-    /// Absolute worktree path on the server.
+    /// Absolute working directory on the server or a registered BET worktree name.
     pub worktree: String,
     pub target: ReviewTarget,
     pub kind: String,

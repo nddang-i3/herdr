@@ -170,6 +170,7 @@ impl App {
             vec![
                 ("HERDR_AGENT_ROLE".into(), "reviewer".into()),
                 ("HERDR_REVIEW_ID".into(), review_id.clone()),
+                ("HERDR_REVIEW_MODE".into(), params.target.mode().into()),
                 ("HERDR_REVIEW_REPORT".into(), report_path_str.clone()),
             ],
             self.state.pane_scrollback_limit_bytes,
@@ -205,6 +206,12 @@ impl App {
                     [
                         (AGENT_ROLE.to_owned(), Some("reviewer".into())),
                         (REVIEW_ID.to_owned(), Some(review_id.clone())),
+                        (
+                            "herdr_review_mode".into(),
+                            Some(params.target.mode().into()),
+                        ),
+                        ("herdr_review_cwd".into(), Some(params.worktree.clone())),
+                        ("herdr_review_target".into(), Some(target_summary.clone())),
                         (REVIEW_REPORT.to_owned(), Some(report_path_str)),
                         (REVIEW_PARENT.to_owned(), parent.clone()),
                         (REVIEW_MODEL.to_owned(), trimmed_model.clone()),
@@ -1251,7 +1258,16 @@ fn validate_review_params(params: &AgentHandoffReviewParams) -> Result<(), &'sta
     match &params.target {
         ReviewTarget::Branch { branch, base } if single_line(branch) && single_line(base) => Ok(()),
         ReviewTarget::Commit { commit } if single_line(commit) => Ok(()),
-        ReviewTarget::Uncommitted => Ok(()),
+        ReviewTarget::Bet {
+            cl: None,
+            shelved: true,
+        } => Err("shelved review requires a changelist"),
+        ReviewTarget::Direct { scope: Some(scope) } if !single_line(scope) => {
+            Err("review scope must be a nonempty single line")
+        }
+        ReviewTarget::Uncommitted | ReviewTarget::Bet { .. } | ReviewTarget::Direct { .. } => {
+            Ok(())
+        }
         _ => Err("branch, base, and commit must be nonempty single lines"),
     }
 }
@@ -1294,6 +1310,33 @@ fn review_launch(
             "uncommitted changes".into(),
             "uncommitted changes".into(),
         ),
+        ReviewTarget::Bet { cl, shelved } => {
+            let name = Path::new(&params.worktree)
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+                .ok_or("missing BET worktree name")?;
+            let change = match cl {
+                Some(n) if *shelved => format!("shelved CL {n}"),
+                Some(n) => format!("CL {n}"),
+                None => "all opened files".to_string(),
+            };
+            (
+                "BET",
+                format!("BET Perforce worktree `{name}`, {change} only"),
+                format!("BET {name} · {change}"),
+            )
+        }
+        ReviewTarget::Direct { scope } => (
+            "direct",
+            format!(
+                "direct review of {}",
+                scope
+                    .as_deref()
+                    .unwrap_or("the artifacts specified in the intent")
+            ),
+            format!("direct · {}", params.worktree),
+        ),
     };
     let skill = match kind {
         Agent::Codex => "$nstack:review",
@@ -1305,6 +1348,17 @@ fn review_launch(
         params.worktree,
         report_path.display()
     );
+    match &params.target {
+        ReviewTarget::Bet { .. } => prompt.push_str(
+            "**Mode:** bet\nInspect only the specified Perforce target in place. \
+             Never sync, edit, shelve, land, submit or remove work.\n",
+        ),
+        ReviewTarget::Direct { .. } => prompt.push_str(
+            "**Mode:** direct\nUse read-only checks on the stated local or remote scope. \
+             No Git diff is assumed.\n",
+        ),
+        _ => {}
+    }
     if let Some(env) = params.env.as_deref().map(str::trim) {
         prompt.push_str(&format!("**Env:** {env}\n"));
     }
@@ -1358,7 +1412,14 @@ fn review_launch(
         argv.push("--".into());
         argv.push(prompt);
     }
-    Ok((format!("Review · {scope}"), target_plain, argv))
+    let label = match &params.target {
+        ReviewTarget::Bet { cl: Some(n), .. } => format!("Review · BET CL {n}"),
+        ReviewTarget::Bet { .. } | ReviewTarget::Direct { .. } => {
+            format!("Review · {scope} · {review_id}")
+        }
+        _ => format!("Review · {scope}"),
+    };
+    Ok((label, target_plain, argv))
 }
 
 #[cfg(test)]
@@ -1582,6 +1643,42 @@ mod tests {
         assert_eq!(label, "Review · uncommitted");
         assert_eq!(target_plain, "uncommitted changes");
         assert!(uncommitted.last().unwrap().contains("uncommitted changes"));
+
+        params.worktree = "/data/bet/worktrees/feature/BET".into();
+        for (cl, shelved, expected) in [
+            (None, false, "all opened files"),
+            (std::num::NonZeroU32::new(4321), false, "CL 4321"),
+            (std::num::NonZeroU32::new(4321), true, "shelved CL 4321"),
+        ] {
+            params.target = ReviewTarget::Bet { cl, shelved };
+            let (_, summary, argv) =
+                review_launch(Agent::Claude, &params, "review-4", report_path).unwrap();
+            assert_eq!(summary, format!("BET feature · {expected}"));
+            let prompt = argv.last().unwrap();
+            assert!(prompt.contains("**Mode:** bet"));
+            assert!(prompt.contains(&format!("worktree `feature`, {expected} only")));
+            assert!(prompt.contains("**Report file:**"));
+        }
+        params.target = ReviewTarget::Bet {
+            cl: None,
+            shelved: true,
+        };
+        assert!(validate_review_params(&params).is_err());
+        params.target = ReviewTarget::Direct {
+            scope: Some("worker config on host B".into()),
+        };
+        let (_, summary, argv) =
+            review_launch(Agent::Antigravity, &params, "review-5", report_path).unwrap();
+        assert!(summary.starts_with("direct · "));
+        let prompt = argv.last().unwrap();
+        assert!(prompt.contains("**Mode:** direct"));
+        assert!(prompt.contains("worker config on host B"));
+        assert!(!prompt.contains("uncommitted changes"));
+        params.target = ReviewTarget::Direct {
+            scope: Some("line\nline".into()),
+        };
+        assert!(validate_review_params(&params).is_err());
+        params.target = ReviewTarget::Uncommitted;
 
         params.intent[0].push_str("\n**Ask:**");
         assert!(review_launch(Agent::Codex, &params, "review-4", report_path).is_err());

@@ -549,7 +549,7 @@ fn finish_wait_response(
 }
 
 fn handle_request(
-    request: Request,
+    mut request: Request,
     api_tx: &ApiRequestSender,
     capabilities: Option<ServerCapabilities>,
     server_stop: Option<&ServerStop>,
@@ -598,7 +598,7 @@ fn handle_request(
         );
     }
 
-    if let Method::AgentHandoffReview(params) = &request.method {
+    if let Method::AgentHandoffReview(params) = &mut request.method {
         if let Err((code, message)) = super::review::check_availability(params) {
             return error_response_json(request.id, code, message);
         }

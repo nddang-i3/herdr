@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use crate::detect::{agent_label, parse_agent_label, Agent};
 
-use super::schema::AgentHandoffReviewParams;
+use super::schema::{AgentHandoffReviewParams, ReviewTarget};
+
+mod bet;
 
 // Shared metadata on the reviewer terminal, also available through agent.get.
 pub(crate) const AGENT_ROLE: &str = "herdr_agent_role";
@@ -27,9 +29,18 @@ pub(crate) fn harness(kind: &str) -> Result<Agent, String> {
 /// Check the plugin in the target machine and worktree using the harness CLI.
 /// This runs on the socket worker before sending the launch to the app loop.
 pub(super) fn check_availability(
-    params: &AgentHandoffReviewParams,
+    params: &mut AgentHandoffReviewParams,
 ) -> Result<(), (&'static str, String)> {
     let kind = harness(&params.kind).map_err(|message| ("review_unavailable", message))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| ("review_probe_failed", err.to_string()))?;
+    if let ReviewTarget::Bet { cl, shelved } = &params.target {
+        params.worktree = runtime
+            .block_on(bet::resolve(&params.worktree, *cl, *shelved))
+            .map_err(|message| ("invalid_review_worktree", message))?;
+    }
     let cwd = Path::new(&params.worktree);
     if !cwd.is_absolute() || !cwd.is_dir() {
         return Err((
@@ -44,10 +55,6 @@ pub(super) fn check_availability(
     if kind == Agent::Codex {
         command.args(["--marketplace", "nstack"]);
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|err| ("review_probe_failed", err.to_string()))?;
     let output = runtime
         .block_on(async {
             let mut command = tokio::process::Command::from(command);
@@ -81,16 +88,18 @@ pub(super) fn check_availability(
             format!("{program} plugin list did not return JSON"),
         )
     })?;
-    if !has_review_skill(kind, &plugins) {
+    let non_git = params.target.mode() != "git";
+    let minimum = if non_git { "1.5.0" } else { "1.1.0" };
+    if !has_review_skill(kind, &plugins, non_git) {
         return Err((
             "review_skill_unavailable",
-            format!("enable nstack 1.1.0 or newer in {program} on the target machine"),
+            format!("enable nstack {minimum} or newer in {program} on the target machine"),
         ));
     }
     Ok(())
 }
 
-fn has_review_skill(kind: Agent, plugins: &serde_json::Value) -> bool {
+fn has_review_skill(kind: Agent, plugins: &serde_json::Value, non_git: bool) -> bool {
     let (entries, key, name) = match kind {
         Agent::Codex => (&plugins["installed"], "pluginId", "nstack@nstack"),
         Agent::Claude => (plugins, "id", "nstack@nstack"),
@@ -99,16 +108,20 @@ fn has_review_skill(kind: Agent, plugins: &serde_json::Value) -> bool {
     };
     entries.as_array().is_some_and(|entries| {
         entries.iter().any(|entry| {
+            let compatible = |min_minor| {
+                entry["version"].as_str().is_some_and(|version| {
+                    let mut parts = version.split('.');
+                    let major = parts.next().and_then(|part| part.parse::<u64>().ok());
+                    let minor = parts.next().and_then(|part| part.parse::<u64>().ok());
+                    matches!(major, Some(2..))
+                        || (major == Some(1) && minor.is_some_and(|n| n >= min_minor))
+                })
+            };
             entry[key] == name
+                && (!non_git || compatible(5))
                 && entry["enabled"] == true
                 && match kind {
-                    Agent::Codex => entry["version"].as_str().is_some_and(|version| {
-                        let mut parts = version.split('.');
-                        let major = parts.next().and_then(|part| part.parse::<u64>().ok());
-                        let minor = parts.next().and_then(|part| part.parse::<u64>().ok());
-                        matches!(major, Some(2..))
-                            || (major == Some(1) && matches!(minor, Some(1..)))
-                    }),
+                    Agent::Codex => compatible(1),
                     Agent::Claude => entry["installPath"].as_str().is_some_and(|path| {
                         Path::new(path).join("skills/review/SKILL.md").is_file()
                     }),
@@ -127,7 +140,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn non_git_review_requires_mode_aware_skill() {
+        for (version, expected) in [("1.4.0", false), ("1.5.0", true), ("2.0.0", true)] {
+            let plugins =
+                json!([{"name":"nstack","version":version,"enabled":true,"skills":["review"]}]);
+            assert_eq!(
+                has_review_skill(Agent::Antigravity, &plugins, true),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn native_review_availability_requires_an_enabled_review_skill() {
+        let has_review_skill =
+            |kind, plugins: &serde_json::Value| super::has_review_skill(kind, plugins, false);
         let codex_plugin = |version, enabled| {
             json!({
                 "installed": [{"pluginId": "nstack@nstack", "enabled": enabled, "version": version}]
