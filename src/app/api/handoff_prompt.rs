@@ -1,9 +1,89 @@
 //! Idle means the agent is not running a turn. It can still have unsent input.
-use crate::detect::Agent;
-use crate::terminal::TerminalRuntime;
+use crate::detect::{Agent, AgentDetection, AgentState};
+use crate::terminal::{TerminalRuntime, TerminalState};
 use unicode_width::UnicodeWidthStr;
 
-pub(super) fn ready(runtime: &TerminalRuntime, agent: Agent) -> bool {
+pub(super) const RECHECK_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
+pub(super) enum Readiness {
+    Ready,
+    Wait(Option<u64>),
+}
+
+pub(super) fn check(
+    terminal: &TerminalState,
+    runtime: &TerminalRuntime,
+    agent: Agent,
+    previous: Option<u64>,
+) -> Readiness {
+    if terminal.managed_agent_launch_pending() {
+        return Readiness::Wait(None);
+    }
+    if terminal.state == AgentState::Idle {
+        return if ready(runtime, agent) {
+            Readiness::Ready
+        } else {
+            Readiness::Wait(None)
+        };
+    }
+
+    // Agy keeps reporting Working between turns with a background task,
+    // and OSC status can lag an idle prompt. Never change the pane status.
+    if agent != Agent::Antigravity
+        || !matches!(terminal.state, AgentState::Working | AgentState::Blocked)
+        || terminal.hook_authority.is_some()
+    {
+        return Readiness::Wait(None);
+    }
+    let revision = runtime.content_seq();
+    if !revision.is_multiple_of(2) || runtime.synchronized_output_active() {
+        return Readiness::Wait(None);
+    }
+    if previous != Some(revision) || !ready(runtime, agent) {
+        return Readiness::Wait(Some(revision));
+    }
+    let screen = runtime.detection_text();
+    let (detection, rule) = crate::detect::manifest::detect_with_osc_and_rule(
+        agent,
+        crate::detect::manifest::DetectionInput {
+            screen: &screen,
+            osc_title: &runtime.agent_osc_title(),
+            osc_progress: &runtime.agent_osc_progress(),
+        },
+    );
+    // The task list sits below the composer. Only the between-turn footer
+    // authorizes input, never the same empty box above "esc to cancel".
+    let background = terminal.state == AgentState::Working
+        && rule.as_deref() == Some(crate::detect::agy_transcript::AGY_BACKGROUND_TASKS_RULE_ID)
+        && screen
+            .trim_end()
+            .lines()
+            .next_back()
+            .is_some_and(|line| line.trim_start().starts_with("? for shortcuts"));
+    if confirmed_prompt(detection, background, revision, runtime.content_seq()) {
+        Readiness::Ready
+    } else {
+        Readiness::Wait(Some(revision))
+    }
+}
+
+fn confirmed_prompt(
+    detection: AgentDetection,
+    background: bool,
+    previous: u64,
+    current: u64,
+) -> bool {
+    previous == current
+        && current.is_multiple_of(2)
+        && !detection.skip_state_update
+        && !detection.visible_blocker
+        && ((detection.state == AgentState::Idle
+            && detection.visible_idle
+            && !detection.visible_working)
+            || (background && detection.state == AgentState::Working && detection.visible_working))
+}
+
+fn ready(runtime: &TerminalRuntime, agent: Agent) -> bool {
     let revision = runtime.content_seq();
     if !revision.is_multiple_of(2)
         || runtime.synchronized_output_active()
@@ -55,6 +135,10 @@ fn empty_composer(screen: &str, marker: char) -> bool {
             }
         }
         let trimmed = text.trim();
+        // The next turn can start redrawing before the state event arrives.
+        if marker == '>' && trimmed.starts_with("esc to cancel") {
+            return false;
+        }
         let border = trimmed.starts_with("───") && trimmed.chars().all(|c| c == '─');
         if let Some(width) = need_top_border {
             // Claude shortens the rule before a session name down to zero
@@ -87,9 +171,83 @@ fn empty_composer(screen: &str, marker: char) -> bool {
     false
 }
 
+// The test PTY sends bytes to a channel without drawing the next prompt.
+#[cfg(test)]
+pub(super) async fn redraw_parent(app: &crate::app::App, tid: &crate::terminal::TerminalId) {
+    let runtime = app.terminal_runtimes.get(tid).unwrap();
+    runtime.test_process_pty_bytes(b"\x1b[H");
+    tokio::time::timeout(RECHECK_DELAY, async {
+        while runtime.input_pending_redraw() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_parent_requires_a_confirmed_prompt_and_an_unchanged_pty() {
+        let idle = AgentDetection {
+            state: AgentState::Idle,
+            visible_idle: true,
+            visible_working: false,
+            visible_blocker: false,
+            skip_state_update: false,
+        };
+        assert!(confirmed_prompt(idle, false, 2, 2));
+        assert!(!confirmed_prompt(idle, false, 2, 4));
+        assert!(!confirmed_prompt(idle, false, 3, 3));
+        let task = AgentDetection {
+            state: AgentState::Working,
+            visible_idle: false,
+            visible_working: true,
+            ..idle
+        };
+        assert!(confirmed_prompt(task, true, 2, 2));
+        assert!(!confirmed_prompt(task, true, 2, 4));
+        assert!(!confirmed_prompt(task, false, 2, 2));
+        assert!(!confirmed_prompt(
+            AgentDetection {
+                visible_blocker: true,
+                ..task
+            },
+            true,
+            2,
+            2
+        ));
+        for uncertain in [
+            AgentDetection {
+                visible_idle: false,
+                ..idle
+            },
+            AgentDetection {
+                skip_state_update: true,
+                ..idle
+            },
+            AgentDetection {
+                visible_blocker: true,
+                ..idle
+            },
+            AgentDetection {
+                visible_working: true,
+                ..idle
+            },
+            AgentDetection {
+                state: AgentState::Blocked,
+                ..idle
+            },
+            AgentDetection {
+                state: AgentState::Working,
+                ..idle
+            },
+        ] {
+            assert!(!confirmed_prompt(uncertain, false, 2, 2));
+        }
+    }
 
     #[tokio::test]
     async fn only_empty_or_placeholder_composers_are_ready() {
@@ -118,6 +276,18 @@ mod tests {
             runtime.test_process_pty_bytes(b"\x1b[2J");
             assert!(!ready(&runtime, agent), "{agent:?}");
         }
+    }
+
+    #[test]
+    fn active_turn_footer_vetoes_a_stale_idle_state() {
+        assert!(!empty_composer(
+            "───\n>\n───\n\x1b[2mesc to cancel\x1b[0m",
+            '>'
+        ));
+        assert!(empty_composer(
+            "esc to cancel\n───\n>\n───\n? for shortcuts",
+            '>'
+        ));
     }
 
     #[test]

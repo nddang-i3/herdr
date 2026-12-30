@@ -3873,8 +3873,18 @@ impl PaneRuntime {
         delay: std::time::Duration,
         deadline: Option<std::time::Instant>,
     ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
-        self.io
-            .queue_user_input_submission(text, enter, delay, deadline)
+        // A review and an implementation can both finish before the PTY
+        // echoes the first prompt. They must not reuse the same empty screen.
+        let revision = self.content_seq();
+        let completion = self
+            .io
+            .queue_user_input_submission(text, enter, delay, deadline)?;
+        self.last_input.set(Some(PendingInput {
+            sent: std::time::Instant::now(),
+            before_echo: Some(revision),
+            unsubmitted: false,
+        }));
+        Ok(completion)
     }
 
     pub fn try_send_paste(&self, text: String) -> Result<(), mpsc::error::TrySendError<Bytes>> {
