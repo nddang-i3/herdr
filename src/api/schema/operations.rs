@@ -180,6 +180,7 @@ mod tests {
             "agent.start",
             "agent.handoff_review",
             "agent.handoff_implement",
+            "agent.handoff_implement.at",
             "agent.handoff_implement.reply",
             "agent.handoff_implement.close",
             "agent.prompt",

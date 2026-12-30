@@ -7,7 +7,8 @@ use sha2::{Digest, Sha256};
 
 use crate::api::schema::{
     AgentHandoffImplementCloseParams, AgentHandoffImplementParams,
-    AgentHandoffImplementReplyParams, Request, ResponseResult,
+    AgentHandoffImplementReplyParams, ImplementTarget, ImplementTask, Method, Request,
+    ResponseResult,
 };
 use crate::app::actions::PaneStateUpdate;
 use crate::app::App;
@@ -15,6 +16,28 @@ use crate::detect::{Agent, AgentState};
 use crate::events::AppEvent;
 
 use super::responses::{encode_error, encode_success};
+
+mod bet;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum ImplMode {
+    #[default]
+    Git,
+    Bet {
+        name: String,
+    },
+    Direct,
+}
+
+impl ImplMode {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Git => "git",
+            Self::Bet { .. } => "bet",
+            Self::Direct => "direct",
+        }
+    }
+}
 
 const MAX_PLAN_BYTES: usize = 512 * 1024;
 const MAX_REPLY_BYTES: usize = 512 * 1024;
@@ -31,6 +54,7 @@ pub(crate) struct PendingImplementation {
     pub(crate) harness_label: String,
     pub(crate) requested_model: Option<String>,
     pub(crate) requested_effort: Option<String>,
+    pub(crate) mode: ImplMode,
     pub(crate) worktree_path: PathBuf,
     pub(crate) branch: String,
     pub(crate) plan_path: PathBuf,
@@ -54,6 +78,8 @@ pub(crate) struct HandoffImplementationState {
     pub harness_label: String,
     pub requested_model: Option<String>,
     pub requested_effort: Option<String>,
+    #[serde(default)]
+    pub mode: ImplMode,
     pub worktree_path: PathBuf,
     pub branch: String,
     pub plan_path: PathBuf,
@@ -68,13 +94,19 @@ pub(crate) struct HandoffImplementationState {
 }
 
 #[derive(Debug)]
+struct GitReservation {
+    repo_key: String,
+    source_repo_root: PathBuf,
+    checkout_key: PathBuf,
+}
+
+#[derive(Debug)]
 pub(crate) struct ImplWorktreeReadyEvent {
     pub(crate) request_id: String,
-    pub(crate) params: AgentHandoffImplementParams,
-    pub(crate) kind: Agent,
-    pub(crate) repo_key: String,
-    pub(crate) source_repo_root: PathBuf,
-    pub(crate) checkout_key: PathBuf,
+    params: ImplementTask,
+    kind: Agent,
+    git: Option<GitReservation>,
+    pub(crate) mode: ImplMode,
     pub(crate) worktree_path: PathBuf,
     pub(crate) branch: String,
     pub(crate) allocated: AllocatedImplFiles,
@@ -140,45 +172,24 @@ impl App {
         request: Request,
         respond_to: std::sync::mpsc::Sender<String>,
     ) -> bool {
-        let crate::api::schema::Method::AgentHandoffImplement(params) = request.method else {
-            return false;
-        };
         let id = request.id;
-
-        let kind = match crate::api::implement::harness(&params.kind) {
+        let (task, validation) = match &request.method {
+            Method::AgentHandoffImplement(p) => (&p.task, validate_implement_params(p)),
+            Method::AgentHandoffImplementAt(p) => (&p.task, validate_task(&p.task)),
+            _ => return false,
+        };
+        if let Err(message) = validation {
+            let _ = respond_to.send(encode_error(id, "invalid_implement_packet", message));
+            return true;
+        }
+        let kind = match crate::api::implement::harness(&task.kind) {
             Ok(kind) => kind,
             Err(message) => {
                 let _ = respond_to.send(encode_error(id, "implement_unavailable", message));
                 return true;
             }
         };
-        let repo_dir = PathBuf::from(&params.repo_root);
-        if !repo_dir.is_absolute() || !repo_dir.is_dir() {
-            let _ = respond_to.send(encode_error(
-                id,
-                "invalid_implement_repo",
-                "repo_root must be an absolute path to an existing Git repository on the server",
-            ));
-            return true;
-        }
-        let Some(info) = crate::workspace::git_worktree_info(&repo_dir).filter(|i| !i.is_bare)
-        else {
-            let _ = respond_to.send(encode_error(
-                id,
-                "invalid_implement_repo",
-                "repo_root must point to a non-bare Git repository or worktree",
-            ));
-            return true;
-        };
-        let Some(space) = crate::workspace::git_space_metadata(&repo_dir) else {
-            let _ = respond_to.send(encode_error(
-                id,
-                "invalid_implement_repo",
-                "could not resolve Git repository metadata for repo_root",
-            ));
-            return true;
-        };
-        if self.parse_workspace_id(&params.workspace_id).is_none() {
+        if self.parse_workspace_id(&task.workspace_id).is_none() {
             let _ = respond_to.send(encode_error(
                 id,
                 "workspace_not_found",
@@ -186,14 +197,8 @@ impl App {
             ));
             return true;
         }
-        if let Err(message) = validate_implement_params(&params) {
-            let _ = respond_to.send(encode_error(id, "invalid_implement_packet", message));
-            return true;
-        }
-
         let files_dir = impl_files_dir();
-        let allocated = match allocate_impl_files(&files_dir, &mut self.next_impl_seq, &params.plan)
-        {
+        let allocated = match allocate_impl_files(&files_dir, &mut self.next_impl_seq, &task.plan) {
             Ok(allocated) => allocated,
             Err(err) => {
                 let _ = respond_to.send(encode_error(
@@ -205,6 +210,80 @@ impl App {
             }
         };
 
+        let params = match request.method {
+            Method::AgentHandoffImplement(p) => p,
+            Method::AgentHandoffImplementAt(p) => {
+                let (mode, worktree_path) = match p.target {
+                    ImplementTarget::Direct { cwd } => {
+                        let path = PathBuf::from(&cwd);
+                        if !single_line(&cwd) || !path.is_absolute() || !path.is_dir() {
+                            cleanup_allocated_files(&allocated);
+                            let _ = respond_to.send(encode_error(
+                                id,
+                                "invalid_implement_cwd",
+                                "direct mode requires an existing absolute directory",
+                            ));
+                            return true;
+                        }
+                        (ImplMode::Direct, path)
+                    }
+                    ImplementTarget::Bet => (
+                        ImplMode::Bet {
+                            name: bet::fresh_name(&allocated.impl_id),
+                        },
+                        PathBuf::new(),
+                    ),
+                };
+                let ready = ImplWorktreeReadyEvent {
+                    request_id: id,
+                    params: p.task,
+                    kind,
+                    git: None,
+                    mode,
+                    worktree_path,
+                    branch: String::new(),
+                    allocated,
+                    result: Ok(()),
+                    respond_to,
+                };
+                if ready.mode == ImplMode::Direct {
+                    self.finish_agent_handoff_implement(ready);
+                } else {
+                    bet::start(ready, self.event_tx.clone());
+                }
+                return true;
+            }
+            _ => unreachable!(),
+        };
+        let repo_dir = PathBuf::from(&params.repo_root);
+        if !repo_dir.is_absolute() || !repo_dir.is_dir() {
+            let _ = respond_to.send(encode_error(
+                id,
+                "invalid_implement_repo",
+                "repo_root must be an absolute path to an existing Git repository on the server",
+            ));
+            cleanup_allocated_files(&allocated);
+            return true;
+        }
+        let Some(info) = crate::workspace::git_worktree_info(&repo_dir).filter(|i| !i.is_bare)
+        else {
+            let _ = respond_to.send(encode_error(
+                id,
+                "invalid_implement_repo",
+                "repo_root must point to a non-bare Git repository or worktree",
+            ));
+            cleanup_allocated_files(&allocated);
+            return true;
+        };
+        let Some(space) = crate::workspace::git_space_metadata(&repo_dir) else {
+            let _ = respond_to.send(encode_error(
+                id,
+                "invalid_implement_repo",
+                "could not resolve Git repository metadata for repo_root",
+            ));
+            cleanup_allocated_files(&allocated);
+            return true;
+        };
         let branch = match params.branch.as_deref().map(str::trim) {
             Some(branch) => branch.to_owned(),
             None => default_impl_branch(&allocated.impl_id),
@@ -266,11 +345,14 @@ impl App {
         let event_tx = self.event_tx.clone();
         let ready = ImplWorktreeReadyEvent {
             request_id: id,
-            params,
+            params: params.task,
             kind,
-            repo_key: space.key,
-            source_repo_root: source_repo_root.clone(),
-            checkout_key,
+            mode: ImplMode::Git,
+            git: Some(GitReservation {
+                repo_key: space.key,
+                source_repo_root: source_repo_root.clone(),
+                checkout_key,
+            }),
             worktree_path: worktree_path.clone(),
             branch: branch.clone(),
             allocated,
@@ -292,9 +374,11 @@ impl App {
             },
         );
         if let Err((ready, err)) = spawned {
-            self.pending_impl_worktree_paths.remove(&ready.checkout_key);
-            self.pending_impl_branches
-                .remove(&(ready.repo_key, ready.branch));
+            if let Some(git) = ready.git {
+                self.pending_impl_worktree_paths.remove(&git.checkout_key);
+                self.pending_impl_branches
+                    .remove(&(git.repo_key, ready.branch));
+            }
             cleanup_allocated_files(&ready.allocated);
             let _ = ready.respond_to.send(encode_error(
                 ready.request_id,
@@ -310,9 +394,8 @@ impl App {
             request_id: id,
             params,
             kind,
-            repo_key,
-            source_repo_root,
-            checkout_key,
+            mode,
+            git,
             worktree_path,
             branch,
             allocated,
@@ -320,22 +403,34 @@ impl App {
             respond_to,
         } = ready;
 
-        self.pending_impl_worktree_paths.remove(&checkout_key);
-        self.pending_impl_branches
-            .remove(&(repo_key, branch.clone()));
+        if let Some(git) = &git {
+            self.pending_impl_worktree_paths.remove(&git.checkout_key);
+            self.pending_impl_branches
+                .remove(&(git.repo_key.clone(), branch.clone()));
+        }
 
         if let Err(err) = result {
             cleanup_allocated_files(&allocated);
             let _ = respond_to.send(encode_error(
                 id,
                 "implement_worktree_failed",
-                format!("could not create isolated implementer worktree on branch {branch}: {err}"),
+                format!(
+                    "could not create {} implementer worktree: {err}",
+                    mode.label()
+                ),
             ));
             return;
         }
 
+        let rollback = || {
+            if let Some(git) = &git {
+                rollback_impl_worktree(&git.source_repo_root, &worktree_path, &branch);
+            } else if let ImplMode::Bet { name } = &mode {
+                bet::rollback(name.clone());
+            }
+        };
         let Some(ws_idx) = self.parse_workspace_id(&params.workspace_id) else {
-            rollback_impl_worktree(&source_repo_root, &worktree_path, &branch);
+            rollback();
             cleanup_allocated_files(&allocated);
             let _ = respond_to.send(encode_error(
                 id,
@@ -346,10 +441,10 @@ impl App {
         };
 
         let (label, argv) =
-            match implement_launch(kind, &params, &allocated, &worktree_path, &branch) {
+            match implement_launch(kind, &params, &allocated, &worktree_path, &branch, &mode) {
                 Ok(launch) => launch,
                 Err(message) => {
-                    rollback_impl_worktree(&source_repo_root, &worktree_path, &branch);
+                    rollback();
                     cleanup_allocated_files(&allocated);
                     let _ = respond_to.send(encode_error(id, "invalid_implement_packet", message));
                     return;
@@ -363,20 +458,29 @@ impl App {
         let question_str = allocated.question_path.to_string_lossy().into_owned();
         let report_str = allocated.report_path.to_string_lossy().into_owned();
 
+        let mut env = vec![
+            ("HERDR_AGENT_ROLE".into(), "implementer".into()),
+            ("HERDR_IMPL_ID".into(), allocated.impl_id.clone()),
+            ("HERDR_IMPL_MODE".into(), mode.label().into()),
+            ("HERDR_IMPL_CWD".into(), worktree_str.clone()),
+            ("HERDR_IMPL_PLAN".into(), plan_str.clone()),
+            ("HERDR_IMPL_QUESTION".into(), question_str.clone()),
+            ("HERDR_IMPL_REPORT".into(), report_str.clone()),
+        ];
+        if mode != ImplMode::Direct {
+            env.push(("HERDR_IMPL_WORKTREE".into(), worktree_str.clone()));
+        }
+        match &mode {
+            ImplMode::Git => env.push(("HERDR_IMPL_BRANCH".into(), branch.clone())),
+            ImplMode::Bet { name } => env.push(("HERDR_IMPL_BET_NAME".into(), name.clone())),
+            ImplMode::Direct => {}
+        }
         let created = self.state.workspaces[ws_idx].create_tab_argv_command(
             rows,
             cols,
             worktree_path.clone(),
             &argv,
-            vec![
-                ("HERDR_AGENT_ROLE".into(), "implementer".into()),
-                ("HERDR_IMPL_ID".into(), allocated.impl_id.clone()),
-                ("HERDR_IMPL_WORKTREE".into(), worktree_str.clone()),
-                ("HERDR_IMPL_BRANCH".into(), branch.clone()),
-                ("HERDR_IMPL_PLAN".into(), plan_str.clone()),
-                ("HERDR_IMPL_QUESTION".into(), question_str.clone()),
-                ("HERDR_IMPL_REPORT".into(), report_str.clone()),
-            ],
+            env,
             self.state.pane_scrollback_limit_bytes,
             self.state.host_terminal_theme,
             appearance,
@@ -406,6 +510,7 @@ impl App {
                     &mut terminal,
                     &allocated.impl_id,
                     parent.as_deref(),
+                    &mode,
                     &worktree_str,
                     &branch,
                     &plan_str,
@@ -429,6 +534,7 @@ impl App {
                         harness_label: crate::detect::agent_label(kind).into(),
                         requested_model: trimmed_model,
                         requested_effort: trimmed_effort,
+                        mode,
                         worktree_path,
                         branch,
                         plan_path: allocated.plan_path,
@@ -445,7 +551,7 @@ impl App {
                 self.finish_api_tab_create(id, ws_idx, tab_idx)
             }
             Err(err) => {
-                rollback_impl_worktree(&source_repo_root, &worktree_path, &branch);
+                rollback();
                 cleanup_allocated_files(&allocated);
                 encode_error(
                     id,
@@ -469,6 +575,7 @@ impl App {
                 harness_label: entry.harness_label.clone(),
                 requested_model: entry.requested_model.clone(),
                 requested_effort: entry.requested_effort.clone(),
+                mode: entry.mode.clone(),
                 worktree_path: entry.worktree_path.clone(),
                 branch: entry.branch.clone(),
                 plan_path: entry.plan_path.clone(),
@@ -534,6 +641,7 @@ impl App {
                         terminal,
                         &saved.impl_id,
                         saved.parent_pane_id.as_deref(),
+                        &saved.mode,
                         &worktree_str,
                         &saved.branch,
                         &plan_str,
@@ -562,6 +670,7 @@ impl App {
                     harness_label: saved.harness_label,
                     requested_model: saved.requested_model,
                     requested_effort: saved.requested_effort,
+                    mode: saved.mode,
                     worktree_path: saved.worktree_path,
                     branch: saved.branch,
                     plan_path: saved.plan_path,
@@ -1417,6 +1526,7 @@ fn patch_implementer_tokens(
     terminal: &mut crate::terminal::TerminalState,
     impl_id: &str,
     parent: Option<&str>,
+    mode: &ImplMode,
     worktree_str: &str,
     branch: &str,
     plan_str: &str,
@@ -1436,8 +1546,23 @@ fn patch_implementer_tokens(
             (AGENT_ROLE.to_owned(), Some("implementer".into())),
             (IMPL_ID.to_owned(), Some(impl_id.to_owned())),
             (IMPL_PARENT.to_owned(), parent.map(ToOwned::to_owned)),
-            (IMPL_WORKTREE.to_owned(), Some(worktree_str.to_owned())),
-            (IMPL_BRANCH.to_owned(), Some(branch.to_owned())),
+            ("herdr_impl_mode".into(), Some(mode.label().into())),
+            ("herdr_impl_cwd".into(), Some(worktree_str.into())),
+            (
+                "herdr_impl_bet_name".into(),
+                match mode {
+                    ImplMode::Bet { name } => Some(name.clone()),
+                    _ => None,
+                },
+            ),
+            (
+                IMPL_WORKTREE.to_owned(),
+                (*mode != ImplMode::Direct).then(|| worktree_str.to_owned()),
+            ),
+            (
+                IMPL_BRANCH.to_owned(),
+                (*mode == ImplMode::Git).then(|| branch.to_owned()),
+            ),
             (IMPL_PLAN.to_owned(), Some(plan_str.to_owned())),
             (IMPL_QUESTION.to_owned(), Some(question_str.to_owned())),
             (IMPL_REPORT.to_owned(), Some(report_str.to_owned())),
@@ -1942,9 +2067,13 @@ fn format_impl_status_message(
         ImplDeliveryKind::ClosedWithQuestion => "closed with question",
         ImplDeliveryKind::ClosedWithoutReport => "closed without report",
     };
+    let location = match &pending.mode {
+        ImplMode::Git => format!("branch {}", pending.branch),
+        ImplMode::Bet { name } => format!("BET {name}"),
+        ImplMode::Direct => "direct".to_string(),
+    };
     let summary = format!(
-        "{agent} · branch {} · {} · pane {}",
-        pending.branch,
+        "{agent} · {location} · {} · pane {}",
         pending.worktree_path.display(),
         pending.impl_pane_id
     );
@@ -1962,20 +2091,29 @@ fn single_line(text: &str) -> bool {
     !text.trim().is_empty() && !text.chars().any(char::is_control)
 }
 
-fn validate_implement_params(params: &AgentHandoffImplementParams) -> Result<(), &'static str> {
+fn validate_task(params: &ImplementTask) -> Result<(), &'static str> {
     if params.plan.trim().is_empty() {
         return Err("plan must not be empty");
     }
     if params.plan.len() > MAX_PLAN_BYTES {
         return Err("plan exceeds maximum size (512 KiB)");
     }
-    if !single_line(&params.repo_root)
-        || [&params.model, &params.effort, &params.env]
-            .into_iter()
-            .flatten()
-            .any(|value| !single_line(value))
+    if [&params.model, &params.effort, &params.env]
+        .into_iter()
+        .flatten()
+        .any(|value| !single_line(value))
     {
-        return Err("repo_root, model, effort, and environment must each be a nonempty single line when supplied");
+        return Err(
+            "model, effort, and environment must each be a nonempty single line when supplied",
+        );
+    }
+    Ok(())
+}
+
+fn validate_implement_params(params: &AgentHandoffImplementParams) -> Result<(), &'static str> {
+    validate_task(&params.task)?;
+    if !single_line(&params.repo_root) {
+        return Err("repo_root must be a nonempty single line");
     }
     if let Some(branch) = params.branch.as_deref() {
         let trimmed = branch.trim();
@@ -2018,22 +2156,43 @@ fn toml_basic_string(value: &str) -> String {
 
 fn implement_launch(
     kind: Agent,
-    params: &AgentHandoffImplementParams,
+    params: &ImplementTask,
     files: &AllocatedImplFiles,
     worktree_path: &Path,
     branch: &str,
+    mode: &ImplMode,
 ) -> Result<(String, Vec<String>), &'static str> {
-    validate_implement_params(params)?;
+    validate_task(params)?;
 
     let skill = match kind {
         Agent::Codex => "$nstack:implement",
         Agent::Claude | Agent::Antigravity => "/nstack:implement",
         _ => return Err("no native nstack implement integration for this harness"),
     };
+    let path = worktree_path.display();
+    let (location, label) = match mode {
+        ImplMode::Git => (
+            format!("**Worktree:** `{path}` (branch `{branch}`)"),
+            format!("Impl · {branch}"),
+        ),
+        ImplMode::Bet { name } => (
+            format!(
+                "**Mode:** bet\n**BET worktree:** `{name}`\n**Project directory:** `{path}`\n\
+                 Use bet tooling. Never edit the shared base or run p4 submit."
+            ),
+            format!("Impl · BET · {}", files.impl_id),
+        ),
+        ImplMode::Direct => (
+            format!(
+                "**Mode:** direct\n**Working directory:** `{path}`\n\
+                 No worktree was created. Follow the brief and preserve repository isolation rules."
+            ),
+            format!("Impl · Direct · {}", files.impl_id),
+        ),
+    };
     let mut prompt = format!(
-        "{skill}\n\n**Impl ID:** `{}`\n**Worktree:** `{}` (branch `{branch}`)\n**Plan file:** `{}`\n**Question file:** `{}`\n**Report file:** `{}`\n",
+        "{skill}\n\n**Impl ID:** `{}`\n{location}\n**Plan file:** `{}`\n**Question file:** `{}`\n**Report file:** `{}`\n",
         files.impl_id,
-        worktree_path.display(),
         files.plan_path.display(),
         files.question_path.display(),
         files.report_path.display()
@@ -2088,7 +2247,7 @@ fn implement_launch(
         argv.push("--".into());
         argv.push(prompt);
     }
-    Ok((format!("Impl · {branch}"), argv))
+    Ok((label, argv))
 }
 
 #[cfg(test)]
@@ -2207,6 +2366,7 @@ mod tests {
             harness_label: "codex".into(),
             requested_model: Some("gpt-5.4".into()),
             requested_effort: Some("high".into()),
+            mode: ImplMode::Git,
             worktree_path: PathBuf::from("/tmp/wt/feat-demo"),
             branch: "feat/demo".into(),
             plan_path: files.plan_path.clone(),
@@ -2247,16 +2407,18 @@ mod tests {
     #[test]
     fn validate_params_rejects_main_master_dash_and_empty_plan() {
         let base_params = || AgentHandoffImplementParams {
-            parent_pane_id: None,
-            workspace_id: "w1".into(),
             repo_root: "/tmp/repo".into(),
-            kind: "codex".into(),
-            plan: "# Plan\nDo the work.".into(),
             branch: Some("feat/demo".into()),
             base: Some("main".into()),
-            model: Some("gpt-5.4".into()),
-            effort: Some("high".into()),
-            env: None,
+            task: ImplementTask {
+                parent_pane_id: None,
+                workspace_id: "w1".into(),
+                kind: "codex".into(),
+                plan: "# Plan\nDo the work.".into(),
+                model: Some("gpt-5.4".into()),
+                effort: Some("high".into()),
+                env: None,
+            },
         };
         assert!(validate_implement_params(&base_params()).is_ok());
 
@@ -2270,7 +2432,7 @@ mod tests {
         }
 
         let mut p = base_params();
-        p.plan = "   \n  ".into();
+        p.task.plan = "   \n  ".into();
         assert!(validate_implement_params(&p).is_err());
 
         let mut p = base_params();
@@ -2293,24 +2455,27 @@ mod tests {
             )
         };
         let make_params = |kind: Agent| AgentHandoffImplementParams {
-            parent_pane_id: None,
-            workspace_id: "w1".into(),
             repo_root: "/tmp/repo".into(),
-            kind: crate::detect::agent_label(kind).into(),
-            plan: "# Plan".into(),
             branch: Some("feat/cache".into()),
             base: None,
-            model: Some("opus".into()),
-            effort: Some("high".into()),
-            env: Some("uv run".into()),
+            task: ImplementTask {
+                parent_pane_id: None,
+                workspace_id: "w1".into(),
+                kind: crate::detect::agent_label(kind).into(),
+                plan: "# Plan".into(),
+                model: Some("opus".into()),
+                effort: Some("high".into()),
+                env: Some("uv run".into()),
+            },
         };
 
         let (label, codex_argv) = implement_launch(
             Agent::Codex,
-            &make_params(Agent::Codex),
+            &make_params(Agent::Codex).task,
             &files,
             &wt,
             "feat/cache",
+            &ImplMode::Git,
         )
         .unwrap();
         assert_eq!(label, "Impl · feat/cache");
@@ -2330,10 +2495,11 @@ mod tests {
 
         let (_, claude_argv) = implement_launch(
             Agent::Claude,
-            &make_params(Agent::Claude),
+            &make_params(Agent::Claude).task,
             &files,
             &wt,
             "feat/cache",
+            &ImplMode::Git,
         )
         .unwrap();
         // Claude must NOT receive --add-dir so it never pauses on a background trust prompt.
@@ -2353,10 +2519,11 @@ mod tests {
 
         let (_, agy_argv) = implement_launch(
             Agent::Antigravity,
-            &make_params(Agent::Antigravity),
+            &make_params(Agent::Antigravity).task,
             &files,
             &wt,
             "feat/cache",
+            &ImplMode::Git,
         )
         .unwrap();
         assert_eq!(
@@ -2382,6 +2549,18 @@ mod tests {
 
     #[tokio::test]
     async fn full_lifecycle_question_reply_finish_followup_and_close() {
+        for mode in [
+            ImplMode::Git,
+            ImplMode::Bet {
+                name: "test-bet".into(),
+            },
+            ImplMode::Direct,
+        ] {
+            exercise_impl_lifecycle(mode).await;
+        }
+    }
+
+    async fn exercise_impl_lifecycle(mode: ImplMode) {
         let dir = unique_temp_dir("lifecycle");
         let mut next_seq = 1;
         let files = allocate_impl_files(&dir, &mut next_seq, "# Plan\nImplement X").unwrap();
@@ -2415,6 +2594,12 @@ mod tests {
             ),
         );
 
+        let pending = app.pending_implementations.get_mut(&impl_pane).unwrap();
+        pending.mode = mode.clone();
+        if mode != ImplMode::Git {
+            pending.branch.clear();
+        }
+
         // 1. Implementer writes a mid-flight question and goes Idle.
         std::fs::write(&files.question_path, "## Issue\nOption A or B?").unwrap();
         app.handle_impl_pane_state_update(&make_update(
@@ -2425,6 +2610,12 @@ mod tests {
         ));
         let msg = recv_submitted(&mut parent_rx).await;
         assert!(msg.contains("[impl-1] needs decision"));
+        assert_eq!(msg.contains("branch "), mode == ImplMode::Git);
+        assert_eq!(
+            msg.contains("BET test-bet"),
+            matches!(mode, ImplMode::Bet { .. })
+        );
+        assert_eq!(msg.contains("· direct ·"), mode == ImplMode::Direct);
         assert!(msg.contains(&files.question_path.display().to_string()));
         assert_eq!(app.state.workspaces[0].tabs.len(), 2);
 
@@ -2918,16 +3109,18 @@ mod tests {
             id: "req_impl_launch".into(),
             method: crate::api::schema::Method::AgentHandoffImplement(
                 AgentHandoffImplementParams {
-                    parent_pane_id: Some(parent_public_id),
-                    workspace_id,
                     repo_root: repo.to_string_lossy().into_owned(),
-                    kind: "codex".into(),
-                    plan: "# Plan\nShip feature.".into(),
                     branch: Some("feat/deferred-wt".into()),
                     base: Some("HEAD".into()),
-                    model: None,
-                    effort: None,
-                    env: None,
+                    task: ImplementTask {
+                        parent_pane_id: Some(parent_public_id),
+                        workspace_id,
+                        kind: "codex".into(),
+                        plan: "# Plan\nShip feature.".into(),
+                        model: None,
+                        effort: None,
+                        env: None,
+                    },
                 },
             ),
         };
@@ -2947,7 +3140,11 @@ mod tests {
         assert!(ready.worktree_path.join("README.md").is_file());
 
         // Clean up the worktree and allocated files without spawning a real codex process.
-        rollback_impl_worktree(&ready.source_repo_root, &ready.worktree_path, &ready.branch);
+        rollback_impl_worktree(
+            &ready.git.as_ref().unwrap().source_repo_root,
+            &ready.worktree_path,
+            &ready.branch,
+        );
         cleanup_allocated_files(&ready.allocated);
         let _ = respond_rx;
         let _ = std::fs::remove_dir_all(&dir);
@@ -2956,6 +3153,19 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn active_implementations_survive_live_server_handoff() {
+        for mode in [
+            ImplMode::Git,
+            ImplMode::Bet {
+                name: "test-bet".into(),
+            },
+            ImplMode::Direct,
+        ] {
+            exercise_impl_restore(mode).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn exercise_impl_restore(mode: ImplMode) {
         let dir = unique_temp_dir("live-handoff");
         let mut next_seq = 5;
         let files = allocate_impl_files(&dir, &mut next_seq, "# Plan").unwrap();
@@ -2976,9 +3186,18 @@ mod tests {
             ),
         );
 
-        let captured = old_app.capture_handoff_implementations();
-        let json = serde_json::to_string(&captured).unwrap();
-        let decoded: Vec<HandoffImplementationState> = serde_json::from_str(&json).unwrap();
+        let pending = old_app.pending_implementations.get_mut(&old_pane).unwrap();
+        pending.mode = mode.clone();
+        if mode != ImplMode::Git {
+            pending.branch.clear();
+        }
+        let mut json = serde_json::to_value(old_app.capture_handoff_implementations()).unwrap();
+        if mode == ImplMode::Git {
+            // Servers predating the new modes did not write this field.
+            json[0].as_object_mut().unwrap().remove("mode");
+        }
+        let decoded: Vec<HandoffImplementationState> = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded[0].mode, mode);
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].impl_id, "impl-5");
 
@@ -3016,6 +3235,22 @@ mod tests {
                 .get(crate::api::implement::IMPL_ID)
                 .map(String::as_str),
             Some("impl-5")
+        );
+
+        assert_eq!(tokens["herdr_impl_mode"], mode.label());
+        assert_eq!(tokens["herdr_impl_parent"], parent_public_id);
+        assert_eq!(tokens["herdr_impl_cwd"], "/tmp/wt/feat-demo");
+        assert_eq!(
+            tokens.contains_key("herdr_impl_branch"),
+            mode == ImplMode::Git
+        );
+        assert_eq!(
+            tokens.contains_key("herdr_impl_worktree"),
+            mode != ImplMode::Direct
+        );
+        assert_eq!(
+            tokens.contains_key("herdr_impl_bet_name"),
+            matches!(mode, ImplMode::Bet { .. })
         );
 
         // Finish callback still fires to parent after handoff!
@@ -3270,16 +3505,18 @@ mod tests {
             id: id.into(),
             method: crate::api::schema::Method::AgentHandoffImplement(
                 AgentHandoffImplementParams {
-                    parent_pane_id: Some(parent_public_id.clone()),
-                    workspace_id: workspace_id.clone(),
                     repo_root: repo.to_string_lossy().into_owned(),
-                    kind: "codex".into(),
-                    plan: "# Plan\nShip feature.".into(),
                     branch: Some(branch.into()),
                     base: Some("HEAD".into()),
-                    model: None,
-                    effort: None,
-                    env: None,
+                    task: ImplementTask {
+                        parent_pane_id: Some(parent_public_id.clone()),
+                        workspace_id: workspace_id.clone(),
+                        kind: "codex".into(),
+                        plan: "# Plan\nShip feature.".into(),
+                        model: None,
+                        effort: None,
+                        env: None,
+                    },
                 },
             ),
         };
@@ -3302,9 +3539,10 @@ mod tests {
         };
         assert!(r1.result.is_ok(), "{:?}", r1.result);
         assert!(r1.worktree_path.join("README.md").is_file());
-        app.pending_impl_worktree_paths.remove(&r1.checkout_key);
+        app.pending_impl_worktree_paths
+            .remove(&r1.git.as_ref().unwrap().checkout_key);
         app.pending_impl_branches
-            .remove(&(r1.repo_key.clone(), r1.branch.clone()));
+            .remove(&(r1.git.as_ref().unwrap().repo_key.clone(), r1.branch.clone()));
 
         // 2. Overlapping distinct branches with colliding slug (`feat/a-b` and `feat/a/b`):
         //    reservation assigns distinct checkout paths and BOTH succeed cleanly.
@@ -3328,11 +3566,19 @@ mod tests {
         for ready in &results {
             assert!(ready.result.is_ok(), "{:?}", ready.result);
             assert!(ready.worktree_path.join("README.md").is_file());
-            rollback_impl_worktree(&ready.source_repo_root, &ready.worktree_path, &ready.branch);
+            rollback_impl_worktree(
+                &ready.git.as_ref().unwrap().source_repo_root,
+                &ready.worktree_path,
+                &ready.branch,
+            );
             cleanup_allocated_files(&ready.allocated);
         }
 
-        rollback_impl_worktree(&r1.source_repo_root, &r1.worktree_path, &r1.branch);
+        rollback_impl_worktree(
+            &r1.git.as_ref().unwrap().source_repo_root,
+            &r1.worktree_path,
+            &r1.branch,
+        );
         cleanup_allocated_files(&r1.allocated);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3356,16 +3602,18 @@ mod tests {
             id: "r_impl".into(),
             method: crate::api::schema::Method::AgentHandoffImplement(
                 AgentHandoffImplementParams {
-                    parent_pane_id: Some(parent_public_id.clone()),
-                    workspace_id: workspace_id.clone(),
                     repo_root: repo.to_string_lossy().into_owned(),
-                    kind: "codex".into(),
-                    plan: "# Plan".into(),
                     branch: Some("feat/race-branch".into()),
                     base: Some("HEAD".into()),
-                    model: None,
-                    effort: None,
-                    env: None,
+                    task: ImplementTask {
+                        parent_pane_id: Some(parent_public_id.clone()),
+                        workspace_id: workspace_id.clone(),
+                        kind: "codex".into(),
+                        plan: "# Plan".into(),
+                        model: None,
+                        effort: None,
+                        env: None,
+                    },
                 },
             ),
         };
@@ -3399,7 +3647,11 @@ mod tests {
         };
         assert!(ready.result.is_ok(), "{:?}", ready.result);
         assert!(ready.worktree_path.join("README.md").is_file());
-        rollback_impl_worktree(&ready.source_repo_root, &ready.worktree_path, &ready.branch);
+        rollback_impl_worktree(
+            &ready.git.as_ref().unwrap().source_repo_root,
+            &ready.worktree_path,
+            &ready.branch,
+        );
         cleanup_allocated_files(&ready.allocated);
 
         // 2. Queued NeedsDecision is evicted when implementer returns to Working.

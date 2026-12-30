@@ -292,19 +292,42 @@ pub struct AgentHandoffReviewParams {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AgentHandoffImplementParams {
-    /// Launcher pane in the destination workspace, when launched from Herdr.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_pane_id: Option<String>,
-    pub workspace_id: String,
+    #[serde(flatten)]
+    pub task: ImplementTask,
     /// Absolute path to the source Git repository or worktree on the server.
     pub repo_root: String,
-    pub kind: String,
-    /// Free-form markdown implementation plan.
-    pub plan: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentHandoffImplementAtParams {
+    #[serde(flatten)]
+    pub task: ImplementTask,
+    pub target: ImplementTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ImplementTarget {
+    /// Provision a fresh Perforce worktree using bet.
+    Bet,
+    /// Use an existing absolute directory on the server without provisioning.
+    Direct { cwd: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ImplementTask {
+    /// Launcher pane in the destination workspace, when launched from Herdr.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pane_id: Option<String>,
+    pub workspace_id: String,
+    pub kind: String,
+    /// Free-form markdown implementation plan.
+    pub plan: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
