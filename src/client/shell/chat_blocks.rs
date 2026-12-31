@@ -87,14 +87,19 @@ impl Block {
         let prefix = first.symbol.as_str();
         match self.agent {
             Agent::Antigravity => {
-                // Typed prompts keep the styled two-space indent. Selected options
-                // wrap flush left, sometimes with only a single character remaining.
-                // Only a real "> " prefix can start a new block or name a tab.
                 let user = |c: &CellData| c.fg == self.text && c.modifier == Modifier::BOLD.bits();
-                let starts = prefix == ">" && space.symbol == " " && user(space);
-                let wraps = continuation && (prefix != " " || user(space));
+                // Only a real "> " prefix can start a block or name a tab.
+                let starts = prefix == ">" && user(first) && space.symbol == " " && user(space);
+                // Agy can leave plain spaces before the styled indent of a nested
+                // bullet. Require a styled space before the text so an indented
+                // bold reply doesn't get absorbed. Selected options wrap flush left.
+                let wraps = continuation
+                    && if prefix == " " {
+                        cells.iter().take_while(|c| c.symbol == " ").any(user)
+                    } else {
+                        user(first)
+                    };
                 (starts || wraps)
-                    && user(first)
                     && cells
                         .iter()
                         .all(|c| c.bg == 0 && (c.symbol == " " || c.skip || user(c)))

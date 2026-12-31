@@ -532,3 +532,37 @@ async fn grouped_agy_answers_share_outer_margins_and_do_not_name_the_tab() {
     }
     assert_eq!(row(&out, rect, 6)[0].bg, 0);
 }
+
+#[tokio::test]
+async fn agy_prompt_keeps_indented_bullets_and_following_lines_together() {
+    let lines = [
+        "\x1b[1;38;2;228;230;231m> Review\x1b[m",
+        "\x1b[1;38;2;228;230;231m  1. Finding\x1b[m",
+        "    \x1b[1;38;2;228;230;231m - Detail\x1b[m",
+        "\x1b[1;38;2;228;230;231m  2. Finding\x1b[m",
+        "\x1b[1;38;2;228;230;231m  \x1b[m",
+        "\x1b[1;38;2;228;230;231m  Verify all\x1b[m",
+        "  \x1b[1;38;2;228;230;231mReply\x1b[m",
+    ];
+    // Scrolling can leave the indented bullet at the top of the viewport.
+    for offset in [0, 2] {
+        let h = (lines.len() - offset) as u16;
+        let data = terminal(16, h, lines[offset..].join("\r\n").as_bytes());
+        let mut state = chat("agy", data.clone());
+        let out = state.compose(100, 30).unwrap();
+        let rect = state.hits.panes[0].inner_rect;
+        for y in 0..h - 1 {
+            assert!(
+                row(&out, rect, y).iter().all(|c| c.bg == GREY),
+                "offset {offset}, row {y}"
+            );
+        }
+        assert_eq!(
+            row(&out, rect, h - 1),
+            row(&data.frame, Rect::new(0, 0, 16, h), h - 1)
+        );
+        if offset > 0 {
+            assert_eq!(state.snapshot.as_ref().unwrap().tabs[0].label, "1");
+        }
+    }
+}
