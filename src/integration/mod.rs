@@ -1,5 +1,6 @@
 mod actions;
 mod claude_settings;
+mod claude_trust;
 mod command;
 mod config_edit;
 mod config_file;
@@ -14,6 +15,7 @@ mod version;
 pub(crate) use actions::{
     install_experimental_letta, install_target, uninstall_experimental_letta, uninstall_target,
 };
+pub(crate) use claude_trust::trust_claude_project;
 #[cfg(test)]
 pub(crate) use env::integration_env_lock;
 pub(crate) use env::{

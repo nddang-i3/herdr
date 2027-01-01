@@ -376,6 +376,13 @@ herdr agent handoff-implement close impl-1
 
 Git is the default and creates an isolated worktree. Only Git accepts `--repo`, `--branch`, and `--base`. BET runs `bet worktree create` on the server and starts in the new Perforce project directory. Direct requires an existing directory on that host and provides no isolation. Both new modes require nstack 1.4.0 or later. All modes support `--model`, `--effort`, and `--env`. The parent receives questions and completion reports. Closing the tab preserves files and worktrees.
 
+Claude Code checks workspace trust separately from tool permissions. To approve future implementation handoffs, opt in on the server with either file below in `$XDG_STATE_HOME/herdr` (default `~/.local/state/herdr`). Only enable this for sources you trust. Project hooks can run code and project permissions take effect.
+
+- Put `trust-repository` in `claude-git-worktrees` to trust each Git repository you target after Herdr creates and verifies a linked worktree. This covers the main checkout and all linked worktrees.
+- Put the absolute, canonical worktree root (for example, `/data/bet/worktrees`) in `claude-bet-worktrees` to trust only the verified `<root>/<generated-name>/BET` project for each new Perforce checkout.
+
+Both apply even when another harness starts the implementation so a later Claude reviewer can use the same checkout. Reviews and direct launches never add trust. Remove the opt-in file to stop future grants. Entries remain in `~/.claude.json` or `$CLAUDE_CONFIG_DIR/.claude.json` after worktree removal.
+
 Use `agent handoff-review` from the author’s Herdr pane to inspect an existing target with the nstack `review` skill. Each example launches one independent review.
 
 ```bash
