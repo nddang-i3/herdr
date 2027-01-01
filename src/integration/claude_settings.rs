@@ -190,13 +190,10 @@ enum EditKind {
     Uninstall,
 }
 
-fn rewrite(
+pub(super) fn parse_object(
     content: &str,
     settings_path: &Path,
-    hook_path: &Path,
-    kind: EditKind,
-    desired: &Value,
-) -> io::Result<String> {
+) -> io::Result<(CstRootNode, CstObject)> {
     let root = CstRootNode::parse(content, &strict_parse_options()).map_err(|err| {
         io::Error::other(format!(
             "failed to parse {}: {err}",
@@ -217,6 +214,17 @@ fn rewrite(
         ))
     })?;
 
+    Ok((root, root_object))
+}
+
+fn rewrite(
+    content: &str,
+    settings_path: &Path,
+    hook_path: &Path,
+    kind: EditKind,
+    desired: &Value,
+) -> io::Result<String> {
+    let (root, root_object) = parse_object(content, settings_path)?;
     let hooks = match root_object.get("hooks") {
         Some(property) => property.object_value().ok_or_else(|| {
             io::Error::other(format!(
@@ -523,7 +531,11 @@ fn canonical_hook_json(hook_path: &Path) -> io::Result<String> {
     ))
 }
 
-fn verify_updated(updated: String, settings_path: &Path, desired: &Value) -> io::Result<String> {
+pub(super) fn verify_updated(
+    updated: String,
+    settings_path: &Path,
+    desired: &Value,
+) -> io::Result<String> {
     let actual = parse_value(&updated, settings_path)?;
     if &actual != desired {
         return Err(io::Error::other(format!(

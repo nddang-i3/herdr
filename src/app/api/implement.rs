@@ -18,6 +18,7 @@ use crate::events::AppEvent;
 use super::responses::{encode_error, encode_success};
 
 mod bet;
+mod git_trust;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ImplMode {
@@ -382,7 +383,13 @@ impl App {
                     &worktree_path,
                     &branch,
                     &base,
-                );
+                )
+                .and_then(|()| {
+                    git_trust::after_create(&info.git_common_dir, &worktree_path).map_err(|err| {
+                        rollback_impl_worktree(&source_repo_root, &worktree_path, &branch);
+                        format!("could not record Claude repository trust: {err}")
+                    })
+                });
                 let _ = event_tx.blocking_send(AppEvent::ImplWorktreeReady(Box::new(ready)));
             },
         );
@@ -2318,7 +2325,7 @@ mod tests {
     use crate::config::Config;
     use crate::workspace::Workspace;
 
-    fn unique_temp_dir(label: &str) -> PathBuf {
+    pub(super) fn unique_temp_dir(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "herdr-impl-{label}-{}-{}",
             std::process::id(),
@@ -2443,7 +2450,7 @@ mod tests {
         }
     }
 
-    fn init_test_repo(repo: &Path) {
+    pub(super) fn init_test_repo(repo: &Path) {
         std::fs::create_dir_all(repo).unwrap();
         let git = |args: &[&str]| {
             let out = crate::noninteractive_process::command("git")
